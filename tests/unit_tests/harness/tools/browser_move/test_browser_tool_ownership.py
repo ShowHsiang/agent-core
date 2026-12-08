@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
 from openjiuwen.core.foundation.llm import ToolCall
 from openjiuwen.core.foundation.llm.model import Model
 from openjiuwen.core.foundation.tool import McpServerConfig
@@ -62,7 +63,10 @@ def browser_factory(monkeypatch, tmp_path):
             **kwargs,
         )
         agents.append(agent)
-        tool = Runner.resource_mgr.get_tool(agent.ability_manager.get("browser_probe_cards").id)
+        card = agent.ability_manager.get("browser_probe_cards")
+        tool = Runner.resource_mgr.get_tool(card.id) if card else next(
+            item for item in agent._pending_tool_registrations if item.card.name == "browser_probe_cards"
+        )
         return agent, tool._runtime
 
     yield create, registrations, removals
@@ -153,3 +157,49 @@ def test_explicit_tool_owner_is_preserved(browser_factory):
     agent, _runtime = create("explicit", tool_owner_id="host-owned-browser")
     assert agent.ability_manager.get("browser_probe_cards").id == "browser_probe_cards_host-owned-browser"
     assert agent.card.id == "openjiuwen.browser_agent"
+
+
+@pytest.mark.asyncio
+async def test_prepare_does_not_bypass_event_registration(browser_factory):
+    create, _registrations, _removals = browser_factory
+    bus = ExtensionEventBus()
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    agent, runtime = create("event", tool_registration_mode="event", extension_bus=bus)
+    pending = list(agent._pending_tool_registrations)
+    try:
+        await prepare_subagent_task_resources(agent)
+        assert agent.ability_manager.get("browser_probe_cards") is None
+        assert agent._pending_tool_registrations == pending
+
+        await agent._flush_tool_registrations()
+        assert not agent._pending_tool_registrations
+        assert await dispatch(agent, "browser_probe_cards") == "ownership-event"
+        await cleanup_subagent_task_resources(agent)
+        card = agent.ability_manager.get("browser_probe_cards")
+        assert Runner.resource_mgr.get_tool(card.id) is None
+
+        await prepare_subagent_task_resources(agent)
+        assert not agent._pending_tool_registrations
+        assert await dispatch(agent, "browser_probe_cards") == "ownership-event"
+    finally:
+        await cleanup_subagent_task_resources(agent)
+    assert runtime._service._heartbeat_task is None
+
+
+@pytest.mark.asyncio
+async def test_prepare_keeps_existing_tools_and_does_not_readd_removed_abilities(browser_factory, monkeypatch):
+    create, _registrations, _removals = browser_factory
+    agent, _runtime = create("registered")
+    register = MagicMock(wraps=agent.ability_manager.add_ability)
+    monkeypatch.setattr(agent.ability_manager, "add_ability", register)
+    try:
+        await prepare_subagent_task_resources(agent)
+        register.assert_not_called()
+        await cleanup_subagent_task_resources(agent)
+        agent.ability_manager.remove_ability("browser_probe_cards")
+        await prepare_subagent_task_resources(agent)
+        assert agent.ability_manager.get("browser_probe_cards") is None
+        assert agent.ability_manager.get("browser_batch_interact") is not None
+        assert await dispatch(agent, "browser_batch_interact") == "ownership-registered"
+    finally:
+        await cleanup_subagent_task_resources(agent)
