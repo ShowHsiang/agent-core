@@ -587,8 +587,14 @@ def create_browser_agent(
     )
 
     async def prepare_browser_tools() -> None:
+        from openjiuwen.core.runner import Runner
+
         for tool in injected_tools:
-            agent.ability_manager.add_ability(tool.card, tool)
+            # Restore released helpers, without bypassing pending event registration
+            # or reinstating an ability explicitly removed by the host.
+            if (agent.ability_manager.get(tool.card.name) is tool.card
+                    and Runner.resource_mgr.get_tool(tool.card.id) is None):
+                agent.ability_manager.add_ability(tool.card, tool)
 
     async def release_browser_tools() -> None:
         from openjiuwen.core.runner import Runner
