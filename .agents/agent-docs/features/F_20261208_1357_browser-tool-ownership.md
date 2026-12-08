@@ -1,0 +1,50 @@
+---
+id: F_20261208_1357_browser-tool-ownership
+title: 并发浏览器子代理工具所有权隔离
+type: F
+author: ShowHsiang
+modules:
+  - openjiuwen/harness/subagents
+files:
+  - openjiuwen/harness/subagents/browser_agent.py
+  - tests/unit_tests/harness/tools/browser_move/test_browser_tool_ownership.py
+designs: []
+design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。
+---
+
+# 并发浏览器子代理工具所有权隔离
+
+## 依据与根因
+
+- 问题：[jiuwenswarm #14233](https://github.com/openJiuwen-ai/jiuwenswarm/issues/14233)。
+- 当前契约：[S_18 子代理生命周期](../specs/harness/S_18_subagents-and-lifecycle.md)。
+- 现场两个团队成员有不同 MCP/page 身份，却将辅助工具注册为同一 AgentCard owner。
+  后注册的 B 覆盖 A 的 reader/batch；B 完成并清理后，A 调用这些工具又启动 B 的连接。
+  A 最后只清理自身，B 的 heartbeat 继续存在。现场使用 LLM 模式，不是 Jev 决策错误。
+
+## 实施与取舍
+
+复用 `DeepAgentConfig.tool_owner_id`、AbilityManager 和现有任务 prepare/cleanup：
+
+1. 工厂默认分配实例唯一 owner，保持稳定 AgentCard/checkpoint；显式 owner 不覆盖。
+2. prepare 恢复本实例辅助工具；逆序 cleanup 先停止 policy/runtime，再删除自身辅助工具注册。
+3. 删除前检查注册对象身份，避免清理其他实例后来注册的对象；同一实例可以再次 prepare。
+
+不修改全局 Runner、页面绑定、Cookie、Jev/LLM 策略，不引入新管理器。
+不把固定 AgentCard 改成随机 ID，以免破坏 checkpoint 身份；不靠前端强制停止 busy 掩盖连接泄漏。
+本修复补充现有生命周期，不替换既有浏览器共享/互斥契约。
+
+## 验证
+
+2026-12-08，Windows，本地既有 Python 环境，未调用模型或外部网页：
+
+- 最新 develop 合并基线 `290a2193e`：factory、runtime tools、service registry、service 及新增 ownership 共 **87 项通过**。
+- 当前 jiuwenswarm release 实际 SDK pin `405f42082`：同一补丁、同一组 **87 项通过**。
+- 新用例通过真实工厂、全局注册表、AbilityManager 派发、任务生命周期及 service heartbeat；仅外部 MCP/page I/O 替换为桩。
+  覆盖 B 正常结束/取消后 A 继续 reader 与 batch、B 不被重启、清理后无 heartbeat/辅助工具、同实例重用、重建及显式 owner。
+- 将工厂替换为修复前版本，同一并发用例两种路径均因 A/B 工具 ID 相同失败；恢复补丁后通过。
+
+命令：`python -m pytest tests/unit_tests/harness/tools/browser_move/{test_browser_tool_ownership,test_create_browser_agent,test_browser_runtime_tools,test_browser_service_registry,test_service}.py`，实际 PowerShell 调用逐一列出文件。
+
+尚未重跑打包 Electron 的真实网站集群任务；宿主页签状态投影修复与验证在 jiuwenswarm 维护。
+该边界需发布验收继续覆盖，不把受控 I/O 回归称为现场端到端验收。
