@@ -52,6 +52,7 @@ from openjiuwen.core.foundation.llm.reasoning import (
 )
 from openjiuwen.core.foundation.llm.model_clients.base_model_client import BaseModelClient
 from openjiuwen.core.foundation.llm.output_parsers.output_parser import BaseOutputParser
+from openjiuwen.core.foundation.llm.utils.request_parameter_fallback import RequestParameterFallback
 from openjiuwen.core.foundation.llm.schema import (
     AudioGenerationResponse,
     ImageGenerationResponse,
@@ -70,11 +71,20 @@ from openjiuwen.core.foundation.llm.schema.message import (
     UserMessage,
 )
 from openjiuwen.core.foundation.llm.schema.message_chunk import AssistantMessageChunk
+from openjiuwen.core.foundation.llm.schema.reference_stream import (
+    IncompleteReferenceStreamError, ReferenceStreamContract, ReferenceStreamTimeoutError,
+)
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
 from openjiuwen.core.foundation.tool import ToolInfo
 from openjiuwen.core.runner.callback import trigger
 from openjiuwen.core.runner.callback.events import LLMCallEvents
 from openjiuwen.core.foundation.llm.utils.provider_error import format_provider_exception
+from openjiuwen.core.foundation.llm.utils.request_sanitizer import (
+    EMPTY_MESSAGE_TEXT,
+    EMPTY_MODEL_RESULT_TEXT,
+    EMPTY_TOOL_RESULT_TEXT,
+    sanitize_message_content,
+)
 
 if TYPE_CHECKING:
     import anthropic
@@ -161,7 +171,10 @@ def _sanitize_replay_block(block: Any) -> Optional[dict]:
             return None
         return {"type": "redacted_thinking", "data": opaque_data}
     if block_type == "text":
-        result = {"type": "text", "text": str(data.get("text") or "")}
+        text = data.get("text")
+        if text is None or (isinstance(text, str) and not text.strip()):
+            return None
+        result = {"type": "text", "text": str(text)}
         if data.get("citations") is not None:
             result["citations"] = copy.deepcopy(data["citations"])
         return result
@@ -470,8 +483,7 @@ def _convert_message_schemas(
             result_content = msg.get("content", "")
             result_blocks = _content_to_blocks(result_content)
             if not result_blocks:
-                # Anthropic requires non-empty content for tool_result; pad.
-                result_blocks = [{"type": "text", "text": ""}]
+                result_blocks = [{"type": "text", "text": EMPTY_TOOL_RESULT_TEXT}]
             pending_tool_results.append({
                 "type": "tool_result",
                 "tool_use_id": tool_call_id,
@@ -503,14 +515,14 @@ def _convert_message_schemas(
                     "input": args_obj,
                 })
             if not blocks:
-                blocks = [{"type": "text", "text": ""}]
+                blocks = [{"type": "text", "text": EMPTY_MODEL_RESULT_TEXT}]
             out.append({"role": "assistant", "content": blocks})
             continue
 
         # user role (or anything else we don't recognize -> treat as user)
         blocks = _content_to_blocks(msg.get("content", ""))
         if not blocks:
-            blocks = [{"type": "text", "text": ""}]
+            blocks = [{"type": "text", "text": EMPTY_MESSAGE_TEXT}]
         out.append({"role": "user", "content": blocks})
 
     _flush_tool_results()
@@ -631,6 +643,9 @@ class AnthropicModelClient(BaseModelClient):
     def __init__(self, model_config: ModelRequestConfig, model_client_config: ModelClientConfig):
         super().__init__(model_config, model_client_config)
         self._base_headers = build_base_headers(custom_headers=model_client_config.custom_headers)
+        self._request_fallback = RequestParameterFallback(
+            model_client_config.client_provider, "Anthropic-compatible",
+        )
 
     def _validate_config(self):
         super()._validate_config()
@@ -905,19 +920,22 @@ class AnthropicModelClient(BaseModelClient):
 
         # Manual thinking.budget_tokens shares the response ceiling with the
         # final answer. Official Anthropic and compatible gateways require
-        # max_tokens > budget_tokens; raise the ceiling instead of silently
-        # shrinking the requested thinking depth.
+        # max_tokens > budget_tokens. The fallback is deliberately bounded to
+        # a safe model output limit, so do not synthesize a larger value when
+        # a thinking budget exhausts it. Callers need to choose a compatible
+        # output cap or a smaller thinking budget.
         thinking_cfg = params.get("thinking")
         if isinstance(thinking_cfg, Mapping):
             budget = thinking_cfg.get("budget_tokens")
             if isinstance(budget, int) and params["max_tokens"] <= budget:
-                llm_logger.debug(
-                    "Anthropic: raising max_tokens from %s to %s so it exceeds "
-                    "thinking.budget_tokens.",
-                    params["max_tokens"],
-                    budget + 1024,
+                raise build_error(
+                    StatusCode.MODEL_CONFIG_ERROR,
+                    error_msg=(
+                        "Anthropic max_tokens must be greater than "
+                        f"thinking.budget_tokens (max_tokens={params['max_tokens']}, "
+                        f"thinking.budget_tokens={budget})."
+                    ),
                 )
-                params["max_tokens"] = budget + 1024
 
         # Compatible gateways may add fields that are not keyword parameters
         # in the Anthropic SDK. Send them through extra_body so the SDK merges
@@ -998,7 +1016,11 @@ class AnthropicModelClient(BaseModelClient):
         # caching. The explicit messages breakpoint above anchors on the last
         # stable message instead (see _apply_messages_cache_breakpoint).
 
-        return params
+        return sanitize_message_content(params, anthropic=True)
+
+    def supports_reference_streaming(self) -> bool:
+        """Support reference-native streaming independently of model-name aliases."""
+        return True
 
     async def invoke(
             self,
@@ -1014,9 +1036,13 @@ class AnthropicModelClient(BaseModelClient):
             timeout: float = None,
             **kwargs,
     ) -> AssistantMessage:
+        reference_contract = kwargs.pop("reference_stream_contract", None)
+        if reference_contract is not None and not isinstance(reference_contract, ReferenceStreamContract):
+            raise build_error(StatusCode.MODEL_CALL_FAILED, error_msg="Invalid reference stream contract")
         tracer_record_data = kwargs.pop("tracer_record_data", None)
         request_custom_headers = kwargs.pop("custom_headers", None)
 
+        reference_log_metadata = {"logical_api": "invoke", "provider_transport": "stream", "reference_stream": True}
         params = self._build_anthropic_params(
             messages=messages,
             tools=tools,
@@ -1025,7 +1051,7 @@ class AnthropicModelClient(BaseModelClient):
             model=model,
             stop=stop,
             max_tokens=max_tokens,
-            stream=False,
+            stream=reference_contract is not None,
             **kwargs,
         )
 
@@ -1033,6 +1059,7 @@ class AnthropicModelClient(BaseModelClient):
         if effective_headers:
             params["extra_headers"] = effective_headers
 
+        params = self._request_fallback.apply_cached(params)
         if tracer_record_data:
             await tracer_record_data(llm_params=params)
 
@@ -1056,17 +1083,41 @@ class AnthropicModelClient(BaseModelClient):
             if timeout is not None:
                 params["timeout"] = timeout
 
-            response = await async_client.messages.create(**params)
+            if reference_contract is None:
+                response = await self._request_fallback.call(
+                    async_client.messages.create,
+                    params,
+                    is_stream=False,
+                )
+                llm_logger.info(
+                    "Anthropic API response received.",
+                    event_type=LogEventType.LLM_CALL_END,
+                    model_name=params.get("model"),
+                    model_provider=self.model_client_config.client_provider,
+                    is_stream=False,
+                )
+                assistant_message = await self._parse_response(response, output_parser)
+            else:
+                from openjiuwen.core.foundation.llm.model_clients.reference_stream import invoke_reference_stream
 
-            llm_logger.info(
-                "Anthropic API response received.",
-                event_type=LogEventType.LLM_CALL_END,
-                model_name=params.get("model"),
-                model_provider=self.model_client_config.client_provider,
-                is_stream=False,
-            )
+                async def parse_message(message):
+                    return await self._parse_response(message, output_parser)
 
-            assistant_message = await self._parse_response(response, output_parser)
+                stream_client = async_client
+                async_client = None  # The bounded helper owns response cleanup and any fallback client.
+                assistant_message = await invoke_reference_stream(
+                    stream_client, params, reference_contract, owned_client=not self._use_shared_client(),
+                    parse_response=parse_message,
+                )
+
+                llm_logger.info(
+                    "Anthropic API response received.",
+                    event_type=LogEventType.LLM_CALL_END,
+                    model_name=params.get("model"),
+                    model_provider=self.model_client_config.client_provider,
+                    is_stream=True,
+                    metadata=reference_log_metadata,
+                )
 
             if tracer_record_data:
                 await tracer_record_data(llm_response=assistant_message)
@@ -1082,15 +1133,19 @@ class AnthropicModelClient(BaseModelClient):
             return assistant_message
 
         except Exception as e:
-            error_detail = format_provider_exception(e, include_exc_type=False)
+            error_detail = (
+                format_provider_exception(e, include_exc_type=False) if reference_contract is None
+                else f"{type(e).__module__}.{type(e).__qualname__}: reference transport failed"
+            )
             await trigger(
                 LLMCallEvents.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                is_stream=False,
+                is_stream=reference_contract is not None,
                 error=e,
                 error_message=(
-                    format_provider_exception(e) if not str(e).strip() else None
+                    (format_provider_exception(e) if not str(e).strip() else None)
+                    if reference_contract is None else error_detail
                 ),
             )
             llm_logger.error(
@@ -1098,9 +1153,14 @@ class AnthropicModelClient(BaseModelClient):
                 event_type=LogEventType.LLM_CALL_ERROR,
                 model_name=params.get("model"),
                 model_provider=self.model_client_config.client_provider,
-                is_stream=False,
+                is_stream=reference_contract is not None,
                 exception=error_detail,
+                **({"metadata": reference_log_metadata} if reference_contract is not None else {}),
             )
+            if reference_contract is not None and isinstance(
+                e, (IncompleteReferenceStreamError, ReferenceStreamTimeoutError),
+            ):
+                raise
             raise build_error(
                 StatusCode.MODEL_CALL_FAILED,
                 error_msg=f"Anthropic API async invoke error: {error_detail}",
@@ -1175,6 +1235,9 @@ class AnthropicModelClient(BaseModelClient):
             # retains thinking signatures so the next agent iteration can replay
             # the assistant turn exactly as Anthropic returned it.
             tool_use_acc: dict[int, dict] = {}
+            # Served model seen on message_start; message_delta's usage does
+            # not carry the model field, so the aggregate keeps this value.
+            served_model_acc: list[str] = []
             last_usage: Optional[UsageMetadata] = None
             final_stop_reason: Optional[str] = None
             accumulated_for_parser = ""
@@ -1188,7 +1251,7 @@ class AnthropicModelClient(BaseModelClient):
                     retry_count=self._sdk_retry_count(getattr(response_stream, "response", None)),
                 )
                 async for event in response_stream:
-                    chunk = self._event_to_chunk(event, tool_use_acc)
+                    chunk = self._event_to_chunk(event, tool_use_acc, served_model_acc)
                     if chunk is None:
                         continue
                     if chunk.usage_metadata is not None:
@@ -1318,7 +1381,10 @@ class AnthropicModelClient(BaseModelClient):
             if isinstance(extra_reasoning, str) and extra_reasoning:
                 reasoning_content = extra_reasoning
 
-        usage_metadata = self._usage_from_anthropic(getattr(response, "usage", None))
+        usage_metadata = self._usage_from_anthropic(
+            getattr(response, "usage", None),
+            self._served_model_name(response),
+        )
 
         parser_content = None
         if parser and content:
@@ -1335,9 +1401,14 @@ class AnthropicModelClient(BaseModelClient):
                 )
 
         stop_reason = getattr(response, "stop_reason", None) or ""
-        finish_reason = "tool_calls" if tool_calls else (
-            "stop" if stop_reason in ("end_turn", "stop_sequence", "max_tokens") else (stop_reason or "stop")
-        )
+        if stop_reason == "max_tokens":
+            finish_reason = "max_tokens"
+        elif tool_calls:
+            finish_reason = "tool_calls"
+        elif stop_reason in ("end_turn", "stop_sequence"):
+            finish_reason = "stop"
+        else:
+            finish_reason = stop_reason or "stop"
 
         provider_metadata_candidates = (
             ("stop_reason", getattr(response, "stop_reason", None)),
@@ -1365,12 +1436,18 @@ class AnthropicModelClient(BaseModelClient):
             provider_metadata=provider_metadata,
         )
 
-    def _usage_from_anthropic(self, usage: Any) -> Optional[UsageMetadata]:
+    def _usage_from_anthropic(
+            self, usage: Any, served_model: str = ""
+    ) -> Optional[UsageMetadata]:
         """Build ``UsageMetadata`` from Anthropic's usage object.
 
         OJ's ``input_tokens`` field is treated as the total prompt seen by the
         model (uncached + cache-read + cache-write). ``cache_tokens`` is the
         read count (the cheap part).
+
+        ``served_model`` is the model reported by the response body; when
+        present it wins over the request-side config for ``model_name``
+        (gen_ai.response.model semantics).
         """
         if usage is None:
             return None
@@ -1393,7 +1470,8 @@ class AnthropicModelClient(BaseModelClient):
         cache_miss = uncached + cache_write
 
         return UsageMetadata(
-            model_name=self.model_config.model_name,
+            # Served model wins; see docstring for the semantics.
+            model_name=served_model or self.model_config.model_name,
             input_tokens=total_input,
             output_tokens=output,
             total_tokens=total_input + output,
@@ -1420,6 +1498,7 @@ class AnthropicModelClient(BaseModelClient):
             self,
             event: Any,
             tool_use_acc: dict[int, dict],
+            served_model_acc: list[str] | None = None,
     ) -> Optional[AssistantMessageChunk]:
         """Map an Anthropic SSE event to ``AssistantMessageChunk``.
 
@@ -1433,7 +1512,10 @@ class AnthropicModelClient(BaseModelClient):
         if etype == "message_start":
             msg = getattr(event, "message", None)
             usage = getattr(msg, "usage", None) if msg is not None else None
-            usage_metadata = self._usage_from_anthropic(usage)
+            served_model = self._served_model_name(msg)
+            if served_model and served_model_acc is not None:
+                served_model_acc.append(served_model)
+            usage_metadata = self._usage_from_anthropic(usage, served_model)
             return AssistantMessageChunk(
                 content="",
                 reasoning_content=None,
@@ -1533,8 +1615,24 @@ class AnthropicModelClient(BaseModelClient):
                     finish_reason="null",
                 )
             if self._is_tool_input_json_delta(dtype, idx, tool_use_acc):
-                tool_use_acc[idx]["args_str"] += getattr(delta, "partial_json", "") or ""
-                return None
+                partial = getattr(delta, "partial_json", "") or ""
+                if not partial:
+                    return None
+                first = not tool_use_acc[idx]["args_str"]
+                tool_use_acc[idx]["args_str"] += partial
+                return AssistantMessageChunk(
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=[ToolCall(
+                        id=tool_use_acc[idx]["id"],
+                        type="function",
+                        name=tool_use_acc[idx]["name"] if first else "",
+                        index=idx,
+                        arguments=partial,
+                    )],
+                    usage_metadata=None,
+                    finish_reason="null",
+                )
             return None
 
         if etype == "content_block_stop":
@@ -1548,21 +1646,31 @@ class AnthropicModelClient(BaseModelClient):
                     metadata=_stream_blocks_metadata(tool_use_acc),
                     finish_reason="null",
                 )
-            args_str = block.get("args_str") or "{}"
-            try:
-                block["input"] = json.loads(args_str)
-            except (TypeError, ValueError):
-                block["input"] = {"_raw_arguments": args_str}
-            return AssistantMessageChunk(
-                content="",
-                reasoning_content=None,
-                tool_calls=[ToolCall(
+            streamed_args = block.get("args_str") or ""
+            if streamed_args:
+                try:
+                    block["input"] = json.loads(streamed_args)
+                except (TypeError, ValueError):
+                    block["input"] = {"_raw_arguments": streamed_args}
+                tool_calls = None
+            else:
+                # Zero-argument or start-populated tool calls emit no input_json_delta;
+                # emit the complete ToolCall on stop so accumulation keeps the call.
+                initial_input = block.get("input")
+                args_str = json.dumps(initial_input, ensure_ascii=False) if initial_input else "{}"
+                if not isinstance(initial_input, dict):
+                    block["input"] = {}
+                tool_calls = [ToolCall(
                     id=block["id"],
                     type="function",
                     name=block["name"],
                     arguments=args_str,
                     index=idx,
-                )],
+                )]
+            return AssistantMessageChunk(
+                content="",
+                reasoning_content=None,
+                tool_calls=tool_calls,
                 metadata=_stream_blocks_metadata(tool_use_acc),
                 usage_metadata=None,
                 finish_reason="null",
@@ -1575,11 +1683,19 @@ class AnthropicModelClient(BaseModelClient):
             finish_reason = "stop"
             if stop_reason == "tool_use":
                 finish_reason = "tool_calls"
-            elif stop_reason in ("end_turn", "stop_sequence", "max_tokens"):
+            elif stop_reason in ("end_turn", "stop_sequence"):
                 finish_reason = "stop"
             elif stop_reason:
                 finish_reason = stop_reason
-            usage_metadata = self._usage_from_anthropic(usage) if usage is not None else None
+            # message_delta's usage block does not carry the model field;
+            # reuse the served model captured on message_start so the
+            # aggregate keeps the response-reported name.
+            served_model = served_model_acc[0] if served_model_acc else ""
+            usage_metadata = (
+                self._usage_from_anthropic(usage, served_model)
+                if usage is not None
+                else None
+            )
             return AssistantMessageChunk(
                 content="",
                 reasoning_content=None,

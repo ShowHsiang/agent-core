@@ -3,7 +3,7 @@
 | 项 | 内容 |
 | --- | --- |
 | 文档类型 | 目标设计草案；尚未确定的内容标为补充建议或待确认项 |
-| 最近一次修订日期 | 2026-10-22 |
+| 最近一次修订日期 | 2026-12-02 |
 | 责任人 | Core Extension 模块维护者；与 Events 的协作由双方维护者共同确认 |
 | 所属模块 | `agent-core/openjiuwen/core/extension/` |
 | 配套文档 | [设计概览](extension-overview.md)、[Core 公共规范](../../../AGENTS.md) |
@@ -356,6 +356,14 @@ Package Manager 根据本次选定的包和 Runtime 里已经生效的依赖检�
 依赖缺失、存在循环或版本不满足时，不加载受影响的计划，并记录原因。目前建议让不受影响的包继续安装。例如，A 注册失败，依赖 A 的 B 就不进入 Runtime；独立的 C 可以继续，其他已成功包也不因此回滚。
 
 同一批里 `package.id` 重复时整批失败。id 已经生效时，该包返回 `EXTENSION_PACKAGE_EXISTS`，不替换。磁盘上有一份目录，不等于它已经在 Runtime 的生效记录里。安装 Handler 按 `package.resolve` 的包序逐包触发 `extension.plan`，不把多个包的扩展混在一起排，也不联网下载依赖。卸载时同一事件检查反向依赖和在途调用。
+
+#### 4.2.5 bundle 根与 managed root
+
+bundle 根使用与普通包相同的 `<install_dir>/<bundle_id>/<version>/` 布局，但 manifest 必须声明 `is_bundle: true`，不得带 domain 或 extensions，成员由 `members[].path` 指向根内目录。Core 解析成员时校验路径逃逸、隐藏段、嵌套、重复 ID、成员上限、成员依赖版本与环，并按 `requires.packages` 分层；bundle 根强制 `enable=false`，只被发现、不被激活，`package.parse` 也不接受它作为普通包源。
+
+成员根由宿主通过 `register_managed_root(package_id, version, root)` 注册，`unregister_managed_root` 释放。`PackageManager` 将 managed root 纳入 `list_installed`、`version_dir`、`managed_versions` 和启动快照；`copy_into_store` 就地返回，`remove_installed` 不删除宿主副本。启动快照只接受已注册的深层根，宿主须在 `load_installed` 前完成注册。成员依赖由容器层检查，宿主可对已检查的成员使用 `begin_operation(..., skip_dependencies=True)` 跳过 Core 报告等待；普通包仍执行完整依赖检查。
+
+宿主负责 bundle 版本、成员状态、冲突和失败回滚；Core 不持久化容器记录，也不跨进程协调成员。
 
 ### 4.3 Orchestrator：单包计划与结果协调
 
@@ -984,7 +992,7 @@ Package Manager 和 Runtime 应在导入前限制声明大小、包内扩展数�
 
 ### 10.3 保留、删除与升级
 
-`schemaVersion` 表示声明格式版本，`package.version` 和依赖范围表示包版本是否兼容，二者不能互相替代。版本号是 `MAJOR.MINOR.PATCH`。版本条件按空白分开，每一段都要满足，例如 `>=1.0.0 <2.0.0`。未在 manifest 规约里定义的字段，解析时拒绝。
+`schemaVersion` 表示声明格式版本，`package.version` 和依赖范围表示包版本是否兼容，二者不能互相替代。版本号是 `MAJOR.MINOR.PATCH`，可带预发布段（`a`/`alpha`、`b`/`beta`、`rc`）或后发布段（`post`/`fix`），段名后必须跟非负整数（如 `0.2.9b5`、`0.2.10-fix2`）。版本条件按空白分开，每一段都要满足，例如 `>=1.0.0 <2.0.0`。未在 manifest 规约里定义的字段，解析时拒绝。
 
 重载读取的是安装目录里的当前文件，并用新的模块名执行这份源码。已经在跑的调用仍使用它开始时加载的模块对象，因此新旧代码可以同时存在到旧调用结束。需要退回旧行为时，把安装目录里的文件改回后再次 `reload`，或卸载后安装旧版本。停止 Registry 不删除调用方的源码、业务数据或外部工具结果。
 

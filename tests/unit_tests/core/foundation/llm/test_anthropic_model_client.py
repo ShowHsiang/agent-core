@@ -3,13 +3,14 @@
 
 """Unit tests for AnthropicModelClient pure converters and helpers.
 
-Scope: schema converters, cache-control breakpoint placement, base_url
-normalization, and usage extraction. Network/SDK paths (invoke/stream)
-are covered separately and require the optional ``anthropic`` SDK.
+Scope: schema converters, cache-control, base_url normalization, usage
+extraction, and offline request compatibility with the optional ``anthropic`` SDK.
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
@@ -20,7 +21,9 @@ from openjiuwen.core.foundation.llm import (
     ModelClientConfig,
     ModelRequestConfig,
     ProviderType,
+    ToolCall,
 )
+from openjiuwen.core.foundation.llm.request_context import disabled_thinking_fallback_scope
 from openjiuwen.core.foundation.llm.schema.config import LLMAuthMode
 from openjiuwen.core.foundation.llm.model_clients.anthropic_model_client import (
     _ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY,
@@ -373,8 +376,10 @@ class TestMidConversationSystemSupport:
             {"role": "tool", "tool_call_id": "t1", "content": ""},
         ])
         tool_result = messages[0]["content"][0]
-        # Anthropic requires non-empty content for tool_result; should be padded
-        assert tool_result["content"] == [{"type": "text", "text": ""}]
+        # Preserve the result fact without constructing an invalid empty text block.
+        assert tool_result["content"] == [{
+            "type": "text", "text": "Tool returned no readable content; execution status is unspecified."
+        }]
 
     def test_unknown_role_treated_as_user(self):
         _, messages = _convert_message_schemas([
@@ -654,6 +659,62 @@ def _make_client() -> AnthropicModelClient:
 
 
 @pytest.mark.asyncio
+async def test_invoke_retries_disabled_thinking_within_compatibility_scope(monkeypatch) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("thinking", {}).get("type") == "disabled" or body.get("enable_thinking") is False:
+            return httpx.Response(400, json={"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "K3.1 Pro does not support disabled thinking mode.",
+            }})
+        return httpx.Response(200, json={
+            "id": "msg-1",
+            "type": "message",
+            "role": "assistant",
+            "model": body["model"],
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 2, "output_tokens": 1},
+        })
+
+    client = _make_client()
+    overrides = {
+        "model": "k3.1-pro",
+        "max_tokens": 16,
+        "extra_body": {
+            "thinking": {"type": "disabled"},
+            "enable_thinking": False,
+            "routing": "keep",
+        },
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        sdk = anthropic.AsyncAnthropic(
+            base_url="https://mock.example.invalid", api_key="mock-key",
+            http_client=http_client, max_retries=0,
+        )
+        monkeypatch.setattr(client, "_create_async_anthropic_client", lambda **_: sdk)
+        with disabled_thinking_fallback_scope():
+            result = await client.invoke("probe", **overrides)
+            cached = await client.invoke("probe", **overrides)
+        with pytest.raises(BaseError, match="does not support disabled thinking"):
+            await client.invoke("probe", **overrides)
+
+    assert result.content == cached.content == "ok"
+    first, retry, cache_hit, ordinary_call = requests
+    assert first["thinking"] == {"type": "disabled"}
+    assert first["enable_thinking"] is False
+    assert first["routing"] == "keep"
+    assert retry == {key: value for key, value in first.items() if key not in {"thinking", "enable_thinking"}}
+    assert cache_hit == retry
+    assert ordinary_call == first
+
+
+@pytest.mark.asyncio
 async def test_stream_output_parser_keeps_raw_deltas_and_emits_parser_fact() -> None:
     class _ResponseStream:
         def __init__(self):
@@ -740,6 +801,76 @@ class TestUsageFromAnthropic:
     def test_none_usage_returns_none(self):
         assert _make_client()._usage_from_anthropic(None) is None
 
+    def test_served_model_wins_over_request_config(self):
+        usage = MagicMock()
+        usage.model_dump.return_value = {"input_tokens": 10, "output_tokens": 5}
+        meta = _make_client()._usage_from_anthropic(usage, "claude-served-4")
+        assert meta is not None
+        assert meta.model_name == "claude-served-4"
+
+    def test_missing_served_model_falls_back_to_request_config(self):
+        usage = MagicMock()
+        usage.model_dump.return_value = {"input_tokens": 10, "output_tokens": 5}
+        meta = _make_client()._usage_from_anthropic(usage)
+        assert meta is not None
+        assert meta.model_name == "claude-opus-4"
+
+    def test_empty_served_model_falls_back_to_request_config(self):
+        usage = MagicMock()
+        usage.model_dump.return_value = {"input_tokens": 10, "output_tokens": 5}
+        meta = _make_client()._usage_from_anthropic(usage, "")
+        assert meta is not None
+        assert meta.model_name == "claude-opus-4"
+
+    def test_message_start_event_passes_served_model(self):
+        usage = MagicMock()
+        usage.model_dump.return_value = {"input_tokens": 10, "output_tokens": 5}
+        event = MagicMock()
+        event.type = "message_start"
+        msg = MagicMock()
+        msg.id = "msg-1"
+        msg.model = "claude-served-4"
+        msg.usage = usage
+        event.message = msg
+
+        chunk = _make_client()._event_to_chunk(event, {})
+
+        assert chunk is not None
+        assert chunk.usage_metadata is not None
+        assert chunk.usage_metadata.model_name == "claude-served-4"
+
+    def test_message_delta_reuses_message_start_served_model(self):
+        start_usage = MagicMock()
+        start_usage.model_dump.return_value = {"input_tokens": 10, "output_tokens": 5}
+        start = MagicMock()
+        start.type = "message_start"
+        msg = MagicMock()
+        msg.id = "msg-1"
+        msg.model = "claude-served-4"
+        msg.usage = start_usage
+        start.message = msg
+
+        delta_usage = MagicMock()
+        delta_usage.model_dump.return_value = {
+            "input_tokens": 12,
+            "output_tokens": 7,
+        }
+        delta = MagicMock()
+        delta.type = "message_delta"
+        inner_delta = MagicMock()
+        inner_delta.stop_reason = "end_turn"
+        delta.delta = inner_delta
+        delta.usage = delta_usage
+
+        client = _make_client()
+        served_acc: list[str] = []
+        client._event_to_chunk(start, {}, served_acc)
+        chunk = client._event_to_chunk(delta, {}, served_acc)
+
+        assert chunk is not None
+        assert chunk.usage_metadata is not None
+        assert chunk.usage_metadata.model_name == "claude-served-4"
+
 
 # ---------------------------------------------------------------------------
 # E. Client registration / identity
@@ -818,6 +949,32 @@ class TestResponseReasoning:
         ]
 
     @pytest.mark.asyncio
+    async def test_non_stream_max_tokens_stop_reason_is_preserved(self):
+        response = MagicMock()
+        response.content = []
+        response.usage = None
+        response.stop_reason = "max_tokens"
+        response.stop_sequence = None
+
+        message = await _make_client()._parse_response(response)
+
+        assert message.finish_reason == "max_tokens"
+        assert message.provider_metadata == {"stop_reason": "max_tokens"}
+
+    @pytest.mark.asyncio
+    async def test_non_stream_max_tokens_stop_reason_wins_over_tool_calls(self):
+        response = MagicMock()
+        response.content = [self._block(type="tool_use", id="t1", name="lookup", input={})]
+        response.usage = None
+        response.stop_reason = "max_tokens"
+        response.stop_sequence = None
+
+        message = await _make_client()._parse_response(response)
+
+        assert message.tool_calls and message.tool_calls[0].id == "t1"
+        assert message.finish_reason == "max_tokens"
+
+    @pytest.mark.asyncio
     async def test_redacted_thinking_is_preserved_but_not_exposed(self):
         response = MagicMock()
         response.content = [
@@ -857,6 +1014,156 @@ class TestResponseReasoning:
             "thinking": "plan",
             "signature": "sig",
         }]
+
+    def test_stream_max_tokens_stop_reason_is_preserved(self):
+        event = MagicMock(type="message_delta")
+        event.delta = MagicMock(stop_reason="max_tokens")
+        event.usage = None
+
+        chunk = _make_client()._event_to_chunk(event, {})
+
+        assert chunk is not None
+        assert chunk.finish_reason == "max_tokens"
+        assert chunk.provider_metadata == {"stop_reason": "max_tokens"}
+
+
+class TestStreamToolCallDeltas:
+    """input_json_delta surfaces argument deltas on the chunk (FEAT-147).
+
+    Tool-call assembly is streamed the same way text is: one frame per delta,
+    keyed by call id, with ``name`` only on the first frame.
+    """
+
+    def _start_tool_use(self, state: dict, index: int = 0, name: str = "lookup") -> None:
+        # ``name`` is reserved by MagicMock's constructor, so set it afterwards.
+        block = MagicMock(type="tool_use", id="toolu_1", input={})
+        block.name = name
+        start = MagicMock(type="content_block_start", index=index)
+        start.content_block = block
+        assert _make_client()._event_to_chunk(start, state) is None
+
+    def _json_delta(self, index: int, partial_json: str) -> MagicMock:
+        event = MagicMock(type="content_block_delta", index=index)
+        event.delta = MagicMock(type="input_json_delta", partial_json=partial_json)
+        return event
+
+    def test_first_delta_carries_id_name_and_first_arguments(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        chunk = client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+
+        assert chunk is not None
+        assert chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": ', index=0)
+        ]
+
+    def test_second_delta_keeps_id_but_drops_name(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+        chunk = client._event_to_chunk(self._json_delta(0, "1}"), state)
+
+        assert chunk is not None
+        assert chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="", arguments="1}", index=0)
+        ]
+
+    def test_empty_partial_json_emits_no_frame(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        assert client._event_to_chunk(self._json_delta(0, ""), state) is None
+
+    def test_no_argument_tool_use_emits_tool_call_on_stop(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments="{}", index=0)
+        ]
+        assert state[0]["input"] == {}
+
+    def test_start_populated_input_without_deltas_emits_tool_call_on_stop(self):
+        client = _make_client()
+        state = {}
+        block = MagicMock(type="tool_use", id="toolu_2", input={"city": "北京"})
+        block.name = "lookup"
+        start = MagicMock(type="content_block_start", index=0)
+        start.content_block = block
+        assert client._event_to_chunk(start, state) is None
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk is not None
+        assert stop_chunk.tool_calls == [
+            ToolCall(id="toolu_2", type="function", name="lookup", arguments='{"city": "北京"}', index=0)
+        ]
+
+    def test_input_json_delta_skips_metadata_snapshot_until_stop(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        delta_chunk = client._event_to_chunk(self._json_delta(0, '{"x": 1}'), state)
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert delta_chunk.metadata == {}
+        assert stop_chunk.metadata[_ANTHROPIC_CONTENT_BLOCKS_METADATA_KEY] == [
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"x": 1}}
+        ]
+        accumulated = delta_chunk + stop_chunk
+        assert accumulated.metadata == stop_chunk.metadata
+        assert accumulated.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": 1}', index=0)
+        ]
+
+    def test_content_block_stop_no_longer_emits_assembled_tool_call(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+        client._event_to_chunk(self._json_delta(0, '{"x": '), state)
+        client._event_to_chunk(self._json_delta(0, "1}"), state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk.tool_calls is None
+        assert state[0]["args_str"] == '{"x": 1}'
+        assert state[0]["input"] == {"x": 1}
+
+    def test_accumulated_deltas_match_assembled_tool_call(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+
+        chunks = [
+            client._event_to_chunk(self._json_delta(0, part), state)
+            for part in ('{"x": ', "1}")
+        ]
+
+        accumulated = chunks[0] + chunks[1]
+        assert accumulated.tool_calls == [
+            ToolCall(id="toolu_1", type="function", name="lookup", arguments='{"x": 1}', index=0)
+        ]
+
+    def test_stop_with_invalid_json_keeps_raw_arguments(self):
+        client = _make_client()
+        state = {}
+        self._start_tool_use(state)
+        client._event_to_chunk(self._json_delta(0, "{not json"), state)
+
+        stop_chunk = client._event_to_chunk(MagicMock(type="content_block_stop", index=0), state)
+
+        assert stop_chunk.tool_calls is None
+        assert state[0]["input"] == {"_raw_arguments": "{not json"}
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1295,42 @@ class TestSamplingParams:
         assert "top_p" not in params
         assert "temperature" not in extra
         assert "top_p" not in extra
+
+    def test_explicit_output_cap_must_exceed_thinking_budget(self):
+        client = _make_client()
+        client.model_config = ModelRequestConfig(
+            model="claude-opus-4",
+            max_tokens=8192,
+            reasoning={"mode": "enabled", "budget_tokens": 8192},
+        )
+
+        with pytest.raises(BaseError, match="max_tokens must be greater than thinking.budget_tokens") as exc_info:
+            self._params(client)
+
+        assert exc_info.value.status is StatusCode.MODEL_CONFIG_ERROR
+
+    def test_implicit_output_cap_allows_thinking_budget_below_model_limit(self):
+        client = _make_client()
+        client.model_config = ModelRequestConfig(
+            model="claude-opus-4",
+            reasoning={"mode": "enabled", "budget_tokens": 32000},
+        )
+
+        params = self._params(client)
+
+        assert params["max_tokens"] == 32768
+
+    def test_implicit_output_cap_rejects_thinking_budget_at_model_limit(self):
+        client = _make_client()
+        client.model_config = ModelRequestConfig(
+            model="claude-opus-4",
+            reasoning={"mode": "enabled", "budget_tokens": 32768},
+        )
+
+        with pytest.raises(BaseError, match="max_tokens must be greater than thinking.budget_tokens") as exc_info:
+            self._params(client)
+
+        assert exc_info.value.status is StatusCode.MODEL_CONFIG_ERROR
 
     def test_base_message_metadata_survives_common_conversion(self):
         client = _make_client()

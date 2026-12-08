@@ -9,10 +9,12 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Literal,
     Optional,
 )
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from openjiuwen.core.foundation.tool.timeout import ToolCallTimeouts, SubagentTimeouts
 
 from openjiuwen.core.common.logging import logger
 from openjiuwen.core.foundation.llm import (
@@ -22,6 +24,7 @@ from openjiuwen.core.foundation.llm import (
 )
 from openjiuwen.core.foundation.tool import (
     McpServerConfig,
+    Tool,
     ToolCard,
 )
 from openjiuwen.core.kv_cache.kv_cache_config import KVCacheAffinityConfig
@@ -34,9 +37,8 @@ from openjiuwen.core.sys_operation.config import (
 from openjiuwen.core.sys_operation.sys_operation import SysOperation, SysOperationCard
 from openjiuwen.harness.schema.build_context import (
     PARENT_SYS_OPERATION_EXTRAS_KEY,
+    SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY,
     BuildContext,
-)
-from openjiuwen.harness.schema.build_context import (
     extension_bus as get_extension_bus,
 )
 from openjiuwen.harness.schema.config import (
@@ -440,6 +442,23 @@ class DeepAgentSpec(BaseModel):
 
     model: Optional[TeamModelConfig] = None
     card: Optional[AgentCard] = None
+    tool_registration_mode: Literal["legacy", "event"] = "legacy"
+    event_tool_types: Optional[list[str]] = None
+    """Provider types whose concrete tools use the event path in event mode.
+
+    ``None`` keeps the direct factory behavior of routing every concrete tool.
+    Hosts that mix event-supported core providers with legacy platform
+    providers can list the supported provider types explicitly.
+    """
+    tool_call_timeouts: ToolCallTimeouts = Field(default_factory=ToolCallTimeouts)
+    subagent_timeouts: dict[str, SubagentTimeouts] = Field(default_factory=dict)
+    subagent_registration_mode: Literal["legacy", "event"] = "legacy"
+    event_subagent_types: Optional[list[str]] = None
+    """Sub-agent card names whose configs use ``agent.register`` in event mode.
+
+    ``None`` selects every resolved ``SubAgentConfig``; an empty list keeps
+    all resolved sub-agents on the legacy static path.
+    """
     system_prompt: Optional[str] = None
     tools: Optional[list[ToolCard | BuiltinToolSpec]] = None
     mcps: Optional[list[McpServerConfig]] = None
@@ -450,6 +469,7 @@ class DeepAgentSpec(BaseModel):
     enable_subagent_runtime: bool = False
     add_general_purpose_agent: bool = False
     enable_security_rail: bool = True
+    enable_model_anomaly_detection_rail: bool = True
     enable_tool_resilience_rail: bool = True
     max_iterations: Optional[int] = None
     workspace: Optional[WorkspaceSpec] = None
@@ -508,18 +528,25 @@ class DeepAgentSpec(BaseModel):
         language: str,
         tool_id_prefix: str | None = None,
         context: "BuildContext | None" = None,
-    ) -> list | None:
+    ) -> tuple[list | None, list[Tool] | None]:
         """Resolve tools list: BuiltinToolSpec → Tool instance, ToolCard passes through."""
         if not self.tools:
-            return None
+            return None, None
         resolved: list = []
+        event_tools: list[Tool] = []
+        selected_event_types = set(self.event_tool_types or ())
         for item in self.tools:
             if isinstance(item, BuiltinToolSpec):
                 tid = f"{tool_id_prefix}.{item.type}" if tool_id_prefix else None
-                resolved.extend(_as_built_list(item.build(language=language, tool_id=tid, context=context)))
+                built = _as_built_list(item.build(language=language, tool_id=tid, context=context))
+                resolved.extend(built)
+                if self.tool_registration_mode == "event" and (
+                    self.event_tool_types is None or item.type in selected_event_types
+                ):
+                    event_tools.extend(tool for tool in built if isinstance(tool, Tool))
             else:
                 resolved.append(item)
-        return resolved or None
+        return resolved or None, event_tools if self.event_tool_types is not None else None
 
     def resolve_parts(self, context: "BuildContext | None" = None) -> Any:
         """Assemble this spec's DeepAgent parts without creating an instance.
@@ -564,6 +591,9 @@ class DeepAgentSpec(BaseModel):
                 member_card_id=member_card_id,
             )
 
+        # These sections apply only to this agent, so keep them out of provider contexts.
+        system_prompt_sections = build_ctx.extras.pop(SYSTEM_PROMPT_SECTIONS_EXTRAS_KEY, None)
+
         # Always publish the parent model (maybe None when Spec has no model)
         # so core.subagent.* / progressive_tool factories can read extras.
         build_ctx.extras["_parent_model"] = llm_model
@@ -586,23 +616,56 @@ class DeepAgentSpec(BaseModel):
                     _as_built_list(rail_spec.build(language=language, workspace=workspace, context=build_ctx)),
                 )
         subagents = None
+        event_subagent_configs = None
         if self.subagents:
-            subagents = []
+            resolved_subagents = []
             for subagent_spec in self.subagents:
-                subagents.extend(
+                resolved_subagents.extend(
                     _as_built_list(
                         subagent_spec.build(parent_model=llm_model, language=language, context=build_ctx),
                     ),
                 )
+            if self.subagent_registration_mode == "event":
+                selected_event_types = set(self.event_subagent_types or ())
+                event_subagent_configs = []
+                for item in resolved_subagents:
+                    if not isinstance(item, SubAgentConfig):
+                        continue
+                    if (
+                        self.event_subagent_types is not None
+                        and item.agent_card.name not in selected_event_types
+                    ):
+                        continue
+                    event_subagent_configs.append(item)
+                event_subagent_ids = {id(item) for item in event_subagent_configs}
+                subagents = [
+                    item for item in resolved_subagents
+                    if id(item) not in event_subagent_ids
+                ]
+            else:
+                subagents = resolved_subagents
+
+        resolved_tools, event_tool_instances = self._resolve_tools(
+            language,
+            self.card.id if self.card else None,
+            context=build_ctx,
+        )
 
         return resolve_deep_agent_parts(
             llm_model,
             card=self.card,
             tool_owner_id=build_ctx.tool_owner_id,
-            system_prompt=self.system_prompt,
-            tools=self._resolve_tools(language, self.card.id if self.card else None, context=build_ctx),
-            mcps=self.mcps,
+            tool_registration_mode=self.tool_registration_mode,
+            tool_call_timeouts=self.tool_call_timeouts,
+            subagent_timeouts=self.subagent_timeouts,
+            subagent_registration_mode=self.subagent_registration_mode,
+            event_tool_instances=event_tool_instances,
+            event_subagent_configs=event_subagent_configs,
             extension_bus=get_extension_bus(build_ctx),
+            system_prompt=self.system_prompt,
+            system_prompt_sections=system_prompt_sections,
+            tools=resolved_tools,
+            mcps=self.mcps,
             subagents=subagents,
             rails=rails,
             enable_task_loop=self.enable_task_loop,
@@ -610,6 +673,7 @@ class DeepAgentSpec(BaseModel):
             enable_subagent_runtime=self.enable_subagent_runtime,
             add_general_purpose_agent=self.add_general_purpose_agent,
             enable_security_rail=self.enable_security_rail,
+            enable_model_anomaly_detection_rail=self.enable_model_anomaly_detection_rail,
             enable_tool_resilience_rail=self.enable_tool_resilience_rail,
             max_iterations=self.max_iterations,
             workspace=workspace,

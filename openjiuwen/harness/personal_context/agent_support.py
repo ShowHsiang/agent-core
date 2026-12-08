@@ -65,6 +65,7 @@ from openjiuwen.harness.personal_context.file_tools import (
     make_personal_context_file_tools as _make_personal_context_file_tools,
 )
 from openjiuwen.harness.personal_context.path_safety import _extended_path
+from openjiuwen.harness.personal_context._run_token_usage import model_usage_phase
 from openjiuwen.harness.personal_context.status_codes import StatusCode, build_error
 from openjiuwen.harness.rails import SecurityRail
 from openjiuwen.harness.rails.context_engineer import ContextProcessorRail
@@ -91,6 +92,7 @@ _REMINDER_TURNS = frozenset({20, 40, 60, 80})
 _PERSONAL_CONTEXT_REAL_INPUT_COMPRESSION_TOKENS = 90_000
 _PERSONAL_CONTEXT_ROUND_LEVEL_PROCESSOR_KEY = "PersonalContextCoreRoundLevelCompressor"
 _PROCESSOR_REGISTRATION_LOCK = Lock()
+_ADVISORY_LOCK_TIMEOUT_SECONDS = 0.5
 _DEFAULT_RETRY_RAIL_FLAG = (
     "enable_model_anomaly_detection_rail"
     if "enable_model_anomaly_detection_rail" in inspect.signature(create_deep_agent).parameters
@@ -277,24 +279,25 @@ async def _after_tool_call_directory_snapshot(
         seen = state.get("seen_directories")
         if not isinstance(lock, asyncio.Lock) or not isinstance(seen, set):
             return
-        async with lock:
-            if not always_attach and _callback_directory_key(directories[0]) in seen:
-                return
-            snapshots = await asyncio.to_thread(
-                lambda: [
-                    _directory_snapshot(
-                        sandbox,
-                        directory,
-                        max_pages_per_directory=max_pages_per_directory,
-                        max_subdirectories_per_directory=max_subdirectories_per_directory,
-                    )
-                    for directory in directories
-                ]
-            )
-            seen.update(_callback_directory_key(directory) for directory in directories)
-            value: object = snapshots if result_key == "directory_snapshots" else snapshots[0]
-            tool_result.data[result_key] = value
-            tool_msg.content += f"\n\n[{result_key}]\n" + json.dumps(value, ensure_ascii=False, sort_keys=True)
+        async with asyncio.timeout(_ADVISORY_LOCK_TIMEOUT_SECONDS):
+            async with lock:
+                if not always_attach and _callback_directory_key(directories[0]) in seen:
+                    return
+                snapshots = await asyncio.to_thread(
+                    lambda: [
+                        _directory_snapshot(
+                            sandbox,
+                            directory,
+                            max_pages_per_directory=max_pages_per_directory,
+                            max_subdirectories_per_directory=max_subdirectories_per_directory,
+                        )
+                        for directory in directories
+                    ]
+                )
+                seen.update(_callback_directory_key(directory) for directory in directories)
+                value: object = snapshots if result_key == "directory_snapshots" else snapshots[0]
+                tool_result.data[result_key] = value
+                tool_msg.content += f"\n\n[{result_key}]\n" + json.dumps(value, ensure_ascii=False, sort_keys=True)
     except Exception:
         # Directory hints are advisory and must never change tool success semantics.
         return
@@ -698,13 +701,17 @@ def _make_context_processor_rail(
     # ContextProcessorRail's forked preset may replace the shared official key.
     # Keep a stable PersonalContext-only alias to the existing core class without mutating
     # the meaning of RoundLevelCompressor for any other agent.
-    with _PROCESSOR_REGISTRATION_LOCK:
+    if not _PROCESSOR_REGISTRATION_LOCK.acquire(timeout=_ADVISORY_LOCK_TIMEOUT_SECONDS):
+        raise _agent_error("PersonalContext processor registration is busy", fallback_allowed=False)
+    try:
         processor_map = getattr(ContextEngine, "_PROCESSOR_MAP")
         registered = processor_map.get(_PERSONAL_CONTEXT_ROUND_LEVEL_PROCESSOR_KEY)
         if registered is None:
             processor_map[_PERSONAL_CONTEXT_ROUND_LEVEL_PROCESSOR_KEY] = RoundLevelCompressor
         elif registered is not RoundLevelCompressor:
             raise _agent_error("PersonalContext context processor registry key is occupied", fallback_allowed=False)
+    finally:
+        _PROCESSOR_REGISTRATION_LOCK.release()
     context_budget = ContextUtils.resolve_context_max(model_name=model_request.model_name)
     trigger_tokens = min(90_000, floor(0.9 * context_budget))
     target_tokens = min(60_000, floor(trigger_tokens * 2 / 3))
@@ -859,6 +866,7 @@ async def _register_agent_callbacks(
     agent: object,
     sandbox: Path,
     *,
+    compression_model: Model | None = None,
     max_pages_per_directory: int = DEFAULT_MAX_PAGES_PER_DIRECTORY,
     max_subdirectories_per_directory: int = DEFAULT_MAX_SUBDIRECTORIES_PER_DIRECTORY,
     progress_hook: Callable[[int], None] | None = None,
@@ -912,6 +920,14 @@ async def _register_agent_callbacks(
             personal_context_after_react_iteration_callback,
         ),
     ]
+    if compression_model is not None:
+        async def bind_compression_model(ctx: AgentCallbackContext) -> None:
+            processor = _remember_context_compressor(ctx, state)
+            if processor is not None:
+                processor.rebind_model(model=compression_model)
+
+        # The context and its processors exist before the first user message is added.
+        callbacks.append((AgentCallbackEvent.ON_USER_MESSAGE, bind_compression_model))
     registered: list[tuple[AgentCallbackEvent, object]] = []
     try:
         for event, callback in callbacks:
@@ -1096,7 +1112,8 @@ async def _invoke_with_length_recovery(
     effective_query = query
     continuations_used = 0
     while True:
-        result = await _maybe_await(cast(Any, agent).invoke({"query": effective_query}, session=session))
+        with model_usage_phase("agent"):
+            result = await _maybe_await(cast(Any, agent).invoke({"query": effective_query}, session=session))
         if not _is_length_limited_result(result):
             return result, None
         if not _discard_length_limited_tail(agent, session_id, result):
@@ -1168,6 +1185,7 @@ async def run_personal_context_agent(
     *,
     model_client: ModelClientConfig,
     model_request: ModelRequestConfig,
+    model_factory: Callable[..., Model] | None = None,
     sandbox_path: Path,
     messages: list[BaseMessage],
     validate_result: Callable[[str, Path], list[str]],
@@ -1196,21 +1214,27 @@ async def run_personal_context_agent(
     session_id: str | None = None
     callbacks: list[tuple[AgentCallbackEvent, object]] = []
     callback_state: dict[str, Any] | None = None
-    try:
-        model = Model(model_client_config=model_client, model_config=model_request)
-        context_processor_rail = _make_context_processor_rail(model_client, model_request)
+
+    def create_agent() -> tuple[Model, object, list[AgentRail]]:
+        build_model = Model if model_factory is None else model_factory
+        model = build_model(model_client_config=model_client, model_config=model_request)
         agent, rails = _make_agent(
             model,
             sandbox,
-            context_processor_rail,
+            _make_context_processor_rail(model_client, model_request),
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             recluster_plan=recluster_plan,
             recluster_apply=recluster_apply,
         )
+        return model, agent, rails
+
+    try:
+        model, agent, rails = create_agent()
         callbacks, callback_state = await _register_agent_callbacks(
             agent,
             sandbox,
+            compression_model=model if model_factory is not None else None,
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             progress_hook=progress_hook,
@@ -1289,20 +1313,11 @@ async def run_personal_context_agent(
             raise _agent_error("agent sandbox restore failed", fallback_allowed=False) from exc
         messages[:] = original_messages
 
-        model = Model(model_client_config=model_client, model_config=model_request)
-        context_processor_rail = _make_context_processor_rail(model_client, model_request)
-        agent, rails = _make_agent(
-            model,
-            sandbox,
-            context_processor_rail,
-            max_pages_per_directory=max_pages_per_directory,
-            max_subdirectories_per_directory=max_subdirectories_per_directory,
-            recluster_plan=recluster_plan,
-            recluster_apply=recluster_apply,
-        )
+        model, agent, rails = create_agent()
         callbacks, callback_state = await _register_agent_callbacks(
             agent,
             sandbox,
+            compression_model=model if model_factory is not None else None,
             max_pages_per_directory=max_pages_per_directory,
             max_subdirectories_per_directory=max_subdirectories_per_directory,
             progress_hook=progress_hook,

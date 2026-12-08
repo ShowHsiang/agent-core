@@ -100,7 +100,7 @@ def _resolve_team_mode(spec: TeamAgentSpec) -> str:
     # "hybrid": the leader keeps its spawn_* tools so the roster can
     # still grow at runtime. Lock it down by setting an explicit
     # "predefined" team_mode.
-    avatar_roles = {TeamRole.HUMAN_AGENT, TeamRole.PASSIVE_HUMAN, TeamRole.BRIDGE_AGENT}
+    avatar_roles = {TeamRole.HUMAN_AGENT, TeamRole.PASSIVE_HUMAN, TeamRole.BRIDGE_AGENT, TeamRole.HOST_MANAGED}
     non_avatar_predefined = [m for m in spec.predefined_members if m.role_type not in avatar_roles]
     return "hybrid" if non_avatar_predefined else "default"
 
@@ -595,10 +595,18 @@ class AgentConfigurator:
             # manager (no second attach path).
             resolved_language = self._blueprint.language if self._blueprint else "cn"
             self._attach_workspace_cache(spec, ctx, resolved_language)
+            self._bind_external_execution_environment(spec, ctx, member_runtime, resolved_language)
             return member_runtime
 
         agent_spec = self.resolve_agent_spec(
             spec, ctx.role, ctx.member_name, agent_template_spec=ctx.agent_template_spec
+        )
+        from openjiuwen.agent_teams.experts.template_connectors import attach_template_connectors
+
+        agent_spec = attach_template_connectors(
+            agent_spec,
+            team_name=(ctx.team_spec.team_name if ctx.team_spec else None) or spec.team_name,
+            member_name=ctx.member_name or "",
         )
         resolved_language = self._blueprint.language if self._blueprint else _resolve_language(agent_spec.language)
         member_name = ctx.member_name
@@ -761,7 +769,8 @@ class AgentConfigurator:
                     "exclude_tools": exclude,
                     "qualify_ids": spec.spawn_mode == "inprocess",
                     "team_name": resolved_team_name,
-                    "team_permissions_enabled": spec.enable_permissions,
+                    # This tool-only flag also retains replies to legacy member requests.
+                    "team_permissions_enabled": spec.enable_permissions or self._requires_legacy_approval(spec),
                 },
             ),
             RailSpec(
@@ -819,38 +828,7 @@ class AgentConfigurator:
 
         reliability_cfg = spec.reliability
         reliability_components = None
-        if reliability_cfg and reliability_cfg.enabled and member_name:
-            role_value = ctx.role.value
-            is_leader = role_value == "leader"
-            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
-            # need one for the cross-process EventAnomalyReporter.
-            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
-                from openjiuwen.agent_teams.reliability.factory import (
-                    build_reliability_components,
-                )
-
-                # Build the stateful core once here (single writer of extras) and
-                # inject it below; each native rebuild wraps it in a fresh rail so
-                # detector windows / the leader sink survive across run cycles.
-                reliability_components = build_reliability_components(
-                    reliability_cfg,
-                    member_name=member_name,
-                    messager=self.messager,
-                    team_name=resolved_team_name,
-                    sender_id=member_name,
-                    is_leader=is_leader,
-                )
-                team_rail_specs.append(
-                    RailSpec(
-                        type=TEAM_RELIABILITY,
-                        params={
-                            "reliability_cfg": reliability_cfg.model_dump(),
-                            "team_name": resolved_team_name,
-                            "sender_id": member_name,
-                            "is_leader": is_leader,
-                        },
-                    ),
-                )
+        reliability_pending = None
 
         # Build the per-member context that carries the team live handles in
         # extras. With a platform-supplied build_context, derive a per-member
@@ -859,8 +837,11 @@ class AgentConfigurator:
         # Workspace root controls where the agent runs; project_dir controls
         # project-scoped providers such as LSP and prompt workspace context.
         # Keep both on the same worktree to avoid a teammate running in the
-        # isolated checkout while project-aware capabilities still point at the
-        # original repository.
+        # isolated checkout while project-aware capabilities still point at
+        # the original repository.
+        # Derived ahead of the rail-spec sections: the deferred reliability
+        # plan below publishes into this member's decoupled extras, so it
+        # must already exist here.
         member_project_dir = ctx.worktree_path if ctx.worktree_path else None
         if spec.build_context is not None:
             context_overrides: dict[str, Any] = {
@@ -883,6 +864,104 @@ class AgentConfigurator:
                 member_card_id=self._card.id,
                 project_dir=member_project_dir,
             )
+        if ctx.agent_template_ref:
+            member_build_context.extras["team.agent_template_ref"] = dict(ctx.agent_template_ref)
+
+        if reliability_cfg and reliability_cfg.enabled and member_name:
+            role_value = ctx.role.value
+            is_leader = role_value == "leader"
+            # Leader uses a LocalAnomalyReporter (no messager needed); teammates
+            # need one for the cross-process EventAnomalyReporter.
+            if role_value in reliability_cfg.monitor_roles and (is_leader or self.messager):
+                from openjiuwen.agent_teams.reliability.factory import (
+                    build_reliability_components,
+                )
+                from openjiuwen.agent_teams.rails.team_context import (
+                    TeamHandleKey,
+                    get_extension_bus,
+                )
+
+                extension_bus = (
+                    get_extension_bus(spec.build_context)
+                    if spec.build_context is not None
+                    else None
+                )
+                # Build the stateful core once here (single writer of extras) and
+                # inject it below; each native rebuild wraps it in a fresh rail so
+                # detector windows / the leader sink survive across run cycles.
+                # With a host extension bus the build defers: the rail factory
+                # gets a pending plan and completes it on first invoke — the
+                # synchronous build chain cannot await the event chain. The
+                # plan publishes into the member's decoupled extras (derived
+                # above): that is the dict the rail factory reads on rebuild,
+                # and writing the shared spec context would never reach it.
+                if extension_bus is None:
+                    reliability_components = build_reliability_components(
+                        reliability_cfg,
+                        member_name=member_name,
+                        messager=self.messager,
+                        team_name=resolved_team_name,
+                        sender_id=member_name,
+                        is_leader=is_leader,
+                    )
+                else:
+                    from openjiuwen.agent_teams.extensions.models import (
+                        TeamReliabilityBuildInput,
+                        TeamReliabilityContext,
+                    )
+                    from openjiuwen.agent_teams.reliability.pending_rail import (
+                        PendingReliabilityPlan,
+                    )
+
+                    member_extras = member_build_context.extras
+
+                    def _publish_reliability(components: Any) -> None:
+                        """Land the built components in the member's reuse slot.
+
+                        The member extras is decoupled from the shared spec
+                        context: the rail factory reads it on rebuild, while
+                        the shared context never sees a member's components.
+                        Retiring the pending plan in the same write keeps a
+                        later rebuild from re-planning once the components
+                        are in place.
+                        """
+                        member_extras[TeamHandleKey.RELIABILITY_COMPONENTS] = components
+                        member_extras.pop(TeamHandleKey.RELIABILITY_PENDING, None)
+
+                    reliability_pending = PendingReliabilityPlan(
+                        build_input=TeamReliabilityBuildInput(
+                            team_name=resolved_team_name,
+                            role=ctx.role,
+                            member_name=member_name,
+                        ),
+                        context=TeamReliabilityContext(
+                            enabled=reliability_cfg.enabled,
+                            monitor_roles=tuple(reliability_cfg.monitor_roles),
+                            detectors=reliability_cfg.detectors,
+                            policy=reliability_cfg.policy,
+                            restart_intensity=reliability_cfg.restart_intensity,
+                        ),
+                        bus=extension_bus,
+                        factory_kwargs={
+                            "messager": self.messager,
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                        publish=_publish_reliability,
+                    )
+                team_rail_specs.append(
+                    RailSpec(
+                        type=TEAM_RELIABILITY,
+                        params={
+                            "reliability_cfg": reliability_cfg.model_dump(),
+                            "team_name": resolved_team_name,
+                            "sender_id": member_name,
+                            "is_leader": is_leader,
+                        },
+                    ),
+                )
+
         # Swarmflow shared infrastructure (worker-model resolver / worker +
         # human base specs / concurrency governor / budget ledger /
         # external-CLI allowlist / expert table). It is a team-level
@@ -951,6 +1030,7 @@ class AgentConfigurator:
             swarmflow_external_cli_agents=swarmflow_external_cli_agents,
             swarmflow_expert_specs=swarmflow_expert_specs,
             reliability_components=reliability_components,
+            reliability_pending=reliability_pending,
             permissions_override=ctx.permissions_override,
             worktree_manager=self.worktree_manager,
             expert_catalog=expert_catalog,
@@ -1114,6 +1194,31 @@ class AgentConfigurator:
         )
         return TeamMemoryManager(params)
 
+    @classmethod
+    def _requires_legacy_approval(cls, spec: TeamAgentSpec) -> bool:
+        """Derive reply capability from specs usable by coordinated members."""
+        candidates = [
+            cls.resolve_agent_spec(spec, member.role_type, member.member_name)
+            for member in spec.predefined_members
+            if member.role_type.is_coordinated_member
+        ]
+        if _resolve_team_mode(spec) != "predefined":
+            candidates.extend(cls.resolve_agent_spec(spec, role) for role in TeamRole if role.is_coordinated_member)
+            from openjiuwen.agent_teams.constants import RESERVED_MEMBER_NAMES
+            from openjiuwen.agent_teams.tools.tool_member import validate_member_name
+
+            reserved = RESERVED_MEMBER_NAMES | {spec.leader.member_name}
+            other_members = {
+                member.member_name for member in spec.predefined_members
+                if not member.role_type.is_coordinated_member
+            }
+            candidates.extend(
+                cls.resolve_agent_spec(spec, TeamRole.TEAMMATE, name)
+                for name in spec.agents
+                if name not in reserved and name not in other_members and validate_member_name(name) is None
+            )
+        return any(agent_spec.approval_required_tools for agent_spec in candidates)
+
     @staticmethod
     def resolve_agent_spec(
         spec: TeamAgentSpec,
@@ -1241,10 +1346,16 @@ class AgentConfigurator:
             enable_hitt=spec.enable_hitt,
             enable_bridge=spec.enable_bridge,
             dispatch_mode=spec.dispatch_mode,
-            enable_task_verification=spec.enable_task_verification,
+            # A member follows the team's settled value (``team_info``); the
+            # leader settles it itself in ``build_team``, from the spec ceiling.
+            enable_task_verification=(
+                spec.enable_task_verification if is_leader else ctx.task_verification(spec.enable_task_verification)
+            ),
+            enable_message_delivery_modes=spec.enable_message_delivery_modes,
             enable_member_messaging=spec.enable_member_messaging,
             max_subtask_depth=spec.max_subtask_depth,
             enable_fork=spec.enable_fork,
+            leader_forkable=spec.leader.cli_agent is None,
             enable_member_goal=spec.member_goal is not None,
             evolution_enabled=spec.evolution_enabled,
             member_workspace_prefix=spec.member_workspace_prefix,
@@ -1255,6 +1366,10 @@ class AgentConfigurator:
             on_member_started=self._on_teammate_created,
             on_member_restarted=on_member_restarted,
             on_member_stopped=on_member_stopped,
+            on_explicit_member_change=(
+                spec.build_context.extras.get("team.on_explicit_member_change")
+                if spec.build_context is not None else None
+            ),
             validate_worktree_isolation=validate_worktree_isolation,
             leader_member_name=ctx.team_spec.leader_member_name if ctx.team_spec else None,
             org_task_manager=org_task_manager,
@@ -1452,6 +1567,37 @@ class AgentConfigurator:
         # manager's resident instance.
         if self.team_backend is not None:
             self.team_backend.attach_workspace_manager(self.workspace_manager)
+
+    def _bind_external_execution_environment(
+        self,
+        spec: TeamAgentSpec,
+        ctx: TeamRuntimeContext,
+        member_runtime: "MemberRuntime",
+        language: str,
+    ) -> None:
+        """Give an external harness member the same environment policy as a native one.
+
+        A native member's ``BuildContext.resolve_execution_environment`` is
+        bound to its ``AbilityManager``; a third-party harness has none, so the
+        same per-member resolver is handed to the runtime and applied to the
+        provider process on every start. Without a platform build context
+        there is no policy to resolve.
+        """
+        bind = getattr(member_runtime, "bind_execution_environment", None)
+        if bind is None or spec.build_context is None:
+            return
+        from openjiuwen.agent_teams.rails.team_context import inject_team_handles
+
+        member_build_context = spec.build_context.derive(
+            member_name=ctx.member_name or "",
+            role=ctx.role.value,
+            language=language,
+            member_card_id=self._card.id,
+        )
+        # Per-member extras, as for a native member: never share the base dict.
+        member_build_context.extras = dict(member_build_context.extras)
+        inject_team_handles(member_build_context.extras, team_backend=self.team_backend)
+        bind(member_build_context.resolve_execution_environment)
 
     def _prepare_external_cli_workspace(
         self,

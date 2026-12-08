@@ -420,6 +420,168 @@ class TestDecator:
             print(item)
         assert results[0][2].get("inputs", {}) == {'inputs': [BaseMessage(role='aa', content='', name=None)]}
 
+    async def test_decorate_foundation_model(self):
+        # Foundation Model carries ModelRequestConfig at the top level (no
+        # `.config` wrapper): the probe must fall through to it instead of the
+        # class-name fallback, so shell spans get the real model name.
+        class FoundationModelStub:
+            def __init__(self):
+                self.model_config = ModelRequestConfig(model="qwen3-max")
+
+            async def invoke(self, **kwargs):
+                return {}
+
+            async def stream(self, **kwargs):
+                if False:
+                    yield {}
+
+        results = []
+
+        async def mock_trigger(handler_class_name: str, event_name: str, **kwargs):
+            results.append([handler_class_name, event_name, kwargs])
+
+        def mock_sync_trigger(handler_class_name: str, event_name: str, **kwargs):
+            results.append([handler_class_name, event_name, kwargs])
+
+        mock_tracer = MagicMock()
+        mock_tracer.trigger = mock_trigger
+        mock_tracer.sync_trigger = mock_sync_trigger
+
+        mock_session = MagicMock()
+        mock_inner_session = MagicMock()
+        mock_session._inner = mock_inner_session
+        mock_inner_session.tracer.return_value = mock_tracer
+
+        mocked_model = decorate_model_with_trace(FoundationModelStub(), mock_session)
+
+        await mocked_model.invoke(model="a", messages=[BaseMessage(role="aa")])
+
+        assert results[0][1] == "on_llm_start"
+        assert results[0][2].get("instance_info", {}).get("class_name", "") == "qwen3-max"
+
+    async def test_decorate_model_display_name_wins_over_service_id(self):
+        """Gateway models put a service id in model_name; the optional
+        model_display_name on the client config makes the span (name and
+        gen_ai.request.model) carry the human-readable name instead."""
+
+        class _DisplayModel:
+            def __init__(self, model: str, display):
+                self.model_config = ModelRequestConfig(model=model)
+                self.model_client_config = (
+                    type("_Cfg", (), {"model_display_name": display})() if display else None
+                )
+
+            async def invoke(self, messages, **kwargs):
+                return BaseMessage(role="assistant", content="ok")
+
+            async def stream(self, messages, **kwargs):
+                yield BaseMessage(role="assistant", content="ok")
+
+        results = []
+
+        async def mock_trigger(handler_class_name: str, event_name: str, **kwargs):
+            results.append([handler_class_name, event_name, kwargs])
+
+        mock_tracer = MagicMock()
+        mock_tracer.trigger = mock_trigger
+        mock_tracer.tracer_agent_span_manager = MagicMock()
+        mock_session = MagicMock()
+        mock_inner_session = MagicMock()
+        mock_session._inner = mock_inner_session
+        mock_inner_session.tracer.return_value = mock_tracer
+        mock_inner_session.span.return_value = MagicMock()
+
+        wrapped = decorate_model_with_trace(_DisplayModel("3f2b8c1e-uuid", "Qwen-Max"), mock_session)
+        await wrapped.invoke([BaseMessage(role="user", content="hi")])
+
+        assert results[0][2]["instance_info"]["class_name"] == "Qwen-Max"
+
+    async def test_decorate_model_without_display_name_keeps_probe_result(self):
+        """Red line: no display name set — class_name stays the probe's
+        model_name exactly as before."""
+
+        class _PlainModel:
+            def __init__(self):
+                # 组件配置形态：ModelRequestConfig 挂在 .config 下（develop
+                # 探针支持的第一跳）。
+                self.config = type(
+                    "_CompCfg", (), {"model_config": ModelRequestConfig(model="3f2b8c1e-uuid")}
+                )()
+                self.model_client_config = None
+
+            async def invoke(self, messages, **kwargs):
+                return BaseMessage(role="assistant", content="ok")
+
+            async def stream(self, messages, **kwargs):
+                yield BaseMessage(role="assistant", content="ok")
+
+        results = []
+
+        async def mock_trigger(handler_class_name: str, event_name: str, **kwargs):
+            results.append([handler_class_name, event_name, kwargs])
+
+        mock_tracer = MagicMock()
+        mock_tracer.trigger = mock_trigger
+        mock_tracer.tracer_agent_span_manager = MagicMock()
+        mock_session = MagicMock()
+        mock_inner_session = MagicMock()
+        mock_session._inner = mock_inner_session
+        mock_inner_session.tracer.return_value = mock_tracer
+        mock_inner_session.span.return_value = MagicMock()
+
+        wrapped = decorate_model_with_trace(_PlainModel(), mock_session)
+        await wrapped.invoke([BaseMessage(role="user", content="hi")])
+
+        assert results[0][2]["instance_info"]["class_name"] == "3f2b8c1e-uuid"
+
+    async def test_decorate_model_display_name_set_directly_on_model(self):
+        """Lowest-priority carrier: a display name set directly on the model
+        object by wiring code wins over the probe when no config carries
+        one, and loses to the client-config carrier when both are set."""
+
+        class _DirectModel:
+            def __init__(self, direct, on_client_config):
+                self.model_config = ModelRequestConfig(model="3f2b8c1e-uuid")
+                self.model_client_config = (
+                    type("_Cfg", (), {"model_display_name": on_client_config})
+                    if on_client_config
+                    else None
+                )
+                if direct:
+                    self.model_display_name = direct
+
+            async def invoke(self, messages, **kwargs):
+                return BaseMessage(role="assistant", content="ok")
+
+            async def stream(self, messages, **kwargs):
+                yield BaseMessage(role="assistant", content="ok")
+
+        results = []
+
+        async def mock_trigger(handler_class_name: str, event_name: str, **kwargs):
+            results.append([handler_class_name, event_name, kwargs])
+
+        mock_tracer = MagicMock()
+        mock_tracer.trigger = mock_trigger
+        mock_tracer.tracer_agent_span_manager = MagicMock()
+        mock_session = MagicMock()
+        mock_inner_session = MagicMock()
+        mock_session._inner = mock_inner_session
+        mock_inner_session.tracer.return_value = mock_tracer
+        mock_inner_session.span.return_value = MagicMock()
+
+        # Direct-set only: wins over the probe's service id.
+        wrapped = decorate_model_with_trace(_DirectModel("Qwen-Max", None), mock_session)
+        await wrapped.invoke([BaseMessage(role="user", content="hi")])
+        assert results[0][2]["instance_info"]["class_name"] == "Qwen-Max"
+
+        # Both set: the client-config carrier wins — direct-set is the
+        # lowest-priority carrier, same order as the rail-side probe.
+        results.clear()
+        wrapped = decorate_model_with_trace(_DirectModel("Direct-Name", "Config-Name"), mock_session)
+        await wrapped.invoke([BaseMessage(role="user", content="hi")])
+        assert results[0][2]["instance_info"]["class_name"] == "Config-Name"
+
     async def test_decorate_model_identity_passthrough(self):
         """identity= merges definition-scoped keys flat into instance_info.
 
@@ -726,6 +888,149 @@ class TestDecator:
         assert [m.content for m in end_payload["outputs"]] == ["partial-1"]
         # Usage seen before abandonment travels with the closing event.
         assert end_payload["usage_metadata"]["input_tokens"] == 10
+
+    async def test_decorate_model_stream_abandoned_fires_end_through_chain(self):
+        """Issue #2426: chain-level companion to the handler-level test above.
+
+        The framework wrap chain now cascades aclose (gen_wrapper and each
+        gen_link drive their inner generator through contextlib.aclosing),
+        so a caller-side aclose finalizes the trace handler synchronously —
+        inside the aclose call, in the caller's contextvars context, with no
+        asyncgen-hook deferral. This is the path production takes
+        (get_model / get_tool decorate the stream entry); the test above
+        pins the handler's own finally contract in isolation.
+        """
+        from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, UsageMetadata
+
+        class _StreamModel:
+            def __init__(self):
+                self.config = MagicMock()
+
+            async def stream(self, messages, **kwargs):
+                yield AssistantMessage(
+                    content="chain-partial-1",
+                    usage_metadata=UsageMetadata(input_tokens=10, output_tokens=5),
+                )
+                yield AssistantMessage(content="chain-partial-2")
+                yield AssistantMessage(content="never-reaches-caller")
+
+            async def invoke(self, messages, **kwargs):
+                raise AssertionError("abandonment test must not hit invoke")
+
+        results = []
+        mocked_model = decorate_model_with_trace(
+            _StreamModel(), self._tpot_mock_env(results)
+        )
+
+        agen = mocked_model.stream([BaseMessage(role="user", content="hi")])
+        first = await agen.__anext__()
+        assert first.content == "chain-partial-1"
+        await agen.aclose()
+
+        # Synchronous finalization: the end event fired inside aclose(), no
+        # gc.collect() / event-loop drain round-trip needed.
+        events = [r[1] for r in results]
+        assert events == ["on_llm_start", "on_llm_end"]
+        end_payload = results[1][2]["outputs"]
+        assert [m.content for m in end_payload["outputs"]] == ["chain-partial-1"]
+        assert end_payload["usage_metadata"]["input_tokens"] == 10
+
+    async def test_decorate_model_stream_abandoned_next_call_not_misparented(self):
+        """Issue #2426, causal-chain endpoint: after an abandoned stream in a
+        bare session, a same-task follow-up call must not parent onto the
+        abandoned span.
+
+        The chain-level test above pins that the end event fires inside
+        aclose(); this one drives the same scenario through the real OTel
+        handler (in-memory exporter) and asserts the downstream invariant
+        the leak broke. With session.span() None (bare-session
+        ambient-fallback form) the follow-up invoke resolves its parent
+        from ambient context — which must no longer hold the abandoned
+        span. Pre-fix the abandoned span stayed half open with its ambient
+        token undetached, so every later same-task span inherited it.
+        """
+        from openjiuwen.core.foundation.llm.schema.message import AssistantMessage, UsageMetadata
+        from openjiuwen.core.session.tracer.tracer import Tracer, TracerHandlerRegistry
+        from openjiuwen.extensions.tracer_otel.config import OtelTracerConfig
+        from openjiuwen.extensions.tracer_otel.handler import OtelAgentHandler
+        from tests.conftest_otel import _EXPORTER, _OTEL_TRACER
+
+        class _StreamModel:
+            def __init__(self):
+                self.config = MagicMock()
+
+            async def stream(self, messages, **kwargs):
+                yield AssistantMessage(
+                    content="endpoint-partial-1",
+                    usage_metadata=UsageMetadata(input_tokens=10, output_tokens=5),
+                )
+                yield AssistantMessage(content="endpoint-partial-2")
+                yield AssistantMessage(content="never-reaches-caller")
+
+            async def invoke(self, messages, **kwargs):
+                return AssistantMessage(
+                    content="follow-up",
+                    usage_metadata=UsageMetadata(input_tokens=3, output_tokens=4),
+                )
+
+        class _BareSession:
+            """Bare session: tracer alive, no live agent span — the form whose
+            parent resolution falls through to ambient context."""
+
+            def __init__(self, tracer):
+                self._tracer = tracer
+
+            def tracer(self):
+                return self._tracer
+
+            def span(self):
+                return None
+
+        class _AgentSession:
+            def __init__(self, inner):
+                self._inner = inner
+
+        # "tracer_agent" is a reserved built-in name; extension handlers
+        # register under their own name and still receive tracer_agent
+        # events — trigger() dispatches by event name across all handlers.
+        TracerHandlerRegistry.register_handler(
+            "otel_agent",
+            OtelAgentHandler(_OTEL_TRACER, OtelTracerConfig(redaction_enabled=False)),
+        )
+        try:
+            tracer = Tracer(session_id="sess-2426-endpoint")
+            tracer.init()
+            _EXPORTER.clear()
+
+            mocked_model = decorate_model_with_trace(
+                _StreamModel(), _AgentSession(_BareSession(tracer))
+            )
+
+            agen = mocked_model.stream([BaseMessage(role="user", content="hi")])
+            first = await agen.__anext__()
+            assert first.content == "endpoint-partial-1"
+            await agen.aclose()
+
+            # Same task, same contextvars context — the exact production shape
+            # of the bug: sequential calls in one asyncio task.
+            follow_up = await mocked_model.invoke([BaseMessage(role="user", content="again")])
+            assert follow_up.content == "follow-up"
+
+            spans = _EXPORTER.get_finished_spans()
+            # Both spans ended — the abandoned one synchronously inside
+            # aclose() (SimpleSpanProcessor exports on end, so list order is
+            # end order).
+            assert len(spans) == 2
+            abandoned, invoke_span = spans
+            # Endpoint invariant: the follow-up span's parent is not the
+            # abandoned span — with ambient properly detached it resolves
+            # as a root.
+            assert invoke_span.parent is None or (
+                invoke_span.parent.span_id != abandoned.context.span_id
+            )
+        finally:
+            TracerHandlerRegistry.unregister_handler("otel_agent")
+            _EXPORTER.clear()
 
     async def test_decorate_model_invoke_cancelled_fires_end(self):
         """CancelledError bypasses except Exception; the finally compensation

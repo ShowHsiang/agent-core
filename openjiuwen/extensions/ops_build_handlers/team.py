@@ -33,13 +33,15 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from openjiuwen.agent_teams.extensions.models import TeamPolicyContext
+from openjiuwen.agent_teams.extensions.models import TeamPolicyContext, TeamReliabilityContext
 from openjiuwen.agent_teams.extensions.ops import (
     MessagePage,
     TaskDependencyInfo,
     TeamReadView,
     TeamResourceResolver,
+    TeamSummary,
     current_policy_context,
+    current_reliability_context,
     current_team_name,
 )
 from openjiuwen.agent_teams.monitor.models import MemberInfo, MessageInfo, TaskInfo, TeamInfo
@@ -418,6 +420,31 @@ def _build_team_methods(resolver: TeamResourceResolver) -> dict[str, Any]:
             )
         return context
 
+    async def reliability_context(_ops: EventHandlerOps) -> TeamReliabilityContext:
+        """Return the read-only config bound to the current reliability build.
+
+        Raises:
+            BaseError: ``AGENT_TEAM_STATE_INVALID`` when queried outside a
+                reliability build — the context exists only inside the build
+                entry's scope.
+        """
+        context = current_reliability_context()
+        if context is None:
+            raise_error(
+                StatusCode.AGENT_TEAM_STATE_INVALID,
+                reason="reliability_context is only available inside a team.build_reliability call",
+            )
+        return context
+
+    async def list_teams(_ops: EventHandlerOps) -> list[TeamSummary]:
+        """List every team as read-only overview rows, oldest first.
+
+        Global by design: teams are discovered from the database, running
+        or stopped, with no session scoping — this is how a plugin finds
+        teams it never saw events for.
+        """
+        return list(await resolver.list_teams())
+
     return {
         "info": info,
         "members": members,
@@ -428,6 +455,8 @@ def _build_team_methods(resolver: TeamResourceResolver) -> dict[str, Any]:
         "messages": messages,
         "message": message,
         "policy_context": policy_context,
+        "reliability_context": reliability_context,
+        "list": list_teams,
     }
 
 

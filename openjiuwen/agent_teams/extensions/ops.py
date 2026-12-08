@@ -34,7 +34,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Iterator, Protocol
 
-from openjiuwen.agent_teams.extensions.models import TeamPolicyContext
+from openjiuwen.agent_teams.extensions.models import TeamPolicyContext, TeamReliabilityContext
 from openjiuwen.agent_teams.monitor.models import MemberInfo, MessageInfo, TaskInfo, TeamInfo
 from openjiuwen.agent_teams.prompts.loader import TemplateLoader
 
@@ -74,6 +74,24 @@ class TaskDependencyInfo:
     task_id: str
     depends_on_task_id: str
     resolved: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TeamSummary:
+    """One team's overview row as returned by ``ops.team.list``.
+
+    Answered from the static tables only: it lists every team that has
+    database rows, running or stopped. Runtime liveness is the monitor
+    event stream's concern, not a field here; ``updated_at`` is the
+    coarse-grained activity signal.
+    """
+
+    team_name: str
+    display_name: str | None
+    leader_member_name: str | None
+    created: int | None
+    updated_at: int | None
+    member_count: int
 
 
 class TeamReadView(Protocol):
@@ -128,6 +146,15 @@ class TeamResourceResolver(Protocol):
 
     async def resolve(self, session_id: str | None, team_name: str) -> TeamReadView | None:
         """Return the team's read view, or None when not accessible."""
+        ...
+
+    async def list_teams(self) -> list[TeamSummary]:
+        """Return one overview row per team, oldest first.
+
+        The database is the source of truth: stopped teams are listed
+        alongside running ones — this is the discovery surface for teams
+        a plugin never saw events for.
+        """
         ...
 
 
@@ -212,15 +239,51 @@ def current_policy_loader() -> TemplateLoader | None:
     return _POLICY_LOADER.get()
 
 
+_RELIABILITY_CONTEXT: ContextVar[TeamReliabilityContext | None] = ContextVar(
+    "team_ops_reliability_context",
+    default=None,
+)
+
+
+@contextmanager
+def bind_reliability_context_scope(context: TeamReliabilityContext) -> Iterator[TeamReliabilityContext]:
+    """Bind the reliability build context for one build scope.
+
+    The build entry binds the effective-config snapshot before triggering
+    ``team.build_reliability``; the CORE and every handler read the same
+    value through :func:`current_reliability_context`. Concurrent builds
+    stay isolated; a nested build restores the outer binding on exit.
+
+    Args:
+        context: The snapshot to bind for the duration of the block.
+
+    Yields:
+        The bound context.
+    """
+    token = _RELIABILITY_CONTEXT.set(context)
+    try:
+        yield context
+    finally:
+        _RELIABILITY_CONTEXT.reset(token)
+
+
+def current_reliability_context() -> TeamReliabilityContext | None:
+    """Return the reliability context bound to the current build, if any."""
+    return _RELIABILITY_CONTEXT.get()
+
+
 __all__ = [
     "MessagePage",
     "TaskDependencyInfo",
     "TeamReadView",
     "TeamResourceResolver",
+    "TeamSummary",
     "bind_policy_context_scope",
     "bind_policy_loader_scope",
+    "bind_reliability_context_scope",
     "bind_team_scope",
     "current_policy_context",
     "current_policy_loader",
+    "current_reliability_context",
     "current_team_name",
 ]

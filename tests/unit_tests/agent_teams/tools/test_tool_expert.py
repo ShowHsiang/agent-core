@@ -197,7 +197,11 @@ def inline_members_on(monkeypatch):
 
 
 def _backend(
-    db: TeamDatabase, *external: ExternalCliAgentSpec, enable_fork: bool = False, dispatch_mode: str = "autonomous"
+    db: TeamDatabase,
+    *external: ExternalCliAgentSpec,
+    enable_fork: bool = False,
+    dispatch_mode: str = "autonomous",
+    leader_forkable: bool = True,
 ) -> TeamBackend:
     return TeamBackend(
         team_name=_TEAM,
@@ -207,6 +211,7 @@ def _backend(
         messager=AsyncMock(spec=Messager),
         external_cli_agents=list(external),
         enable_fork=enable_fork,
+        leader_forkable=leader_forkable,
         dispatch_mode=dispatch_mode,
     )
 
@@ -692,13 +697,14 @@ async def test_spawned_member_is_built_from_its_row_snapshot_even_after_the_pack
     backend = _backend(db)
     tool = _tools(backend, catalog)["spawn_expert"]
     assert (await tool.invoke({"expert": "clip", "group": "designer", "member_name": "clip-1"})).success
-    snapshot_at_spawn = get_member_agent_template(await backend.get_member("clip-1")).snapshot
+    template_at_spawn = get_member_agent_template(await backend.get_member("clip-1"))
 
     # Upgrade, then uninstall the package: the row alone rebuilds the member.
     _expert_package(packages["designer"] / "agents" / "clip", "clip", description="changed")
     shutil.rmtree(packages["designer"])
-    snapshot, external = _template_fields(await backend.get_member("clip-1"))
-    assert snapshot == snapshot_at_spawn
+    snapshot, external, ref = _template_fields(await backend.get_member("clip-1"))
+    assert snapshot == template_at_spawn.snapshot
+    assert ref == template_at_spawn.ref
     assert external is None
 
     spec = TeamAgentSpec(agents={"leader": DeepAgentSpec(), "teammate": _teammate_base()})
@@ -721,7 +727,7 @@ async def test_predefined_and_spawned_members_assemble_identically(
     tool = _tools(backend, catalog)["spawn_expert"]
     assert (await tool.invoke({"expert": "clip", "group": "designer", "member_name": "clip-1"})).success
     row = await backend.get_member("clip-1")
-    snapshot, _ = _template_fields(row)
+    snapshot, _, _ = _template_fields(row)
     spawned_spec = apply_template_snapshot(_teammate_base(), snapshot)
 
     assert spawned_spec.agent_template_spec == predefined.spec.agent_template_spec
@@ -895,7 +901,7 @@ async def test_external_expert_registers_an_external_cli_member_with_the_merged_
     assert [Path(skill["dir"]).name for skill in merged.skills] == ["skill", "claude-expert-skill"]
 
     # Cold recovery / process spawn: the config is read back from the row.
-    _, template_external = _template_fields(row)
+    _, template_external, _ = _template_fields(row)
     spec = TeamAgentSpec(agents={"leader": DeepAgentSpec()}, external_cli_agents=[declared])
     assert _external_cli_config_for_member(spec, "cli-1", "claude", template_external) == merged
     assert _external_cli_config_for_member(spec, "cli-1", "claude") == declared
@@ -1101,7 +1107,7 @@ async def test_snapshot_of_a_deleted_package_fails_loudly_when_mounted(
 
     backend = _backend(db)
     assert (await _tools(backend, catalog)["spawn_expert"].invoke({"expert": "finance", "member_name": "f-1"})).success
-    snapshot, _ = _template_fields(await backend.get_member("f-1"))
+    snapshot, _, _ = _template_fields(await backend.get_member("f-1"))
     shutil.rmtree(packages["finance"])
     with pytest.raises(Exception, match="lookup.py"):
         resolve_agent_template_parts(AgentTemplateSpec.model_validate(snapshot), BuildContext(language="cn"))
@@ -1241,6 +1247,20 @@ def test_inline_member_offers_cli_fields_only_when_cli_kinds_are_declared(
     )
     assert set(with_catalog["external_cli"]["properties"]) == {"fallback_model_name", "builtin_model", "effort"}
     assert "<builtin_model_catalog>" in with_catalog["external_cli"]["properties"]["builtin_model"]["description"]
+
+
+@pytest.mark.level0
+@pytest.mark.usefixtures("inline_members_on")
+def test_cli_agent_enum_lists_the_declared_kinds(db: TeamDatabase, catalog: FakeCatalog) -> None:
+    """The cli_agent enum is the declared kind set — the leader sees the legal values."""
+    kinds = [ExternalCliAgentSpec(cli_agent="claude"), ExternalCliAgentSpec(cli_agent="acme.my_agent")]
+    backend = _backend(db, *kinds)
+    teammate = SpawnTeammateTool(backend, make_translator("en")).card.input_params["properties"]
+    assert teammate["cli_agent"]["enum"] == ["acme.my_agent", "claude"]
+
+    tool = _scheduled_create_task(backend, catalog)
+    member = tool.card.input_params["properties"]["tasks"]["items"]["properties"]["member"]["properties"]
+    assert member["cli_agent"]["enum"] == ["acme.my_agent", "claude"]
 
 
 @pytest.mark.level0
@@ -1413,3 +1433,56 @@ async def test_rejected_batch_rolls_back_external_cli_members(db: TeamDatabase, 
     assert not result.success
     assert await _member_count(db) == 0
     assert backend.external_cli_agent_names() == frozenset()
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [None, "leader1"])
+async def test_cli_leader_rejects_forking_from_itself(
+    db: TeamDatabase, catalog: FakeCatalog, source: str | None
+) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=False)
+    capture = MagicMock()
+    backend.set_expert_fork_capture(capture)
+    tools = _tools(backend, catalog)
+    expert_inputs = {"expert": "finance", "member_name": "finance-1", "fork": True}
+    teammate_inputs = {"member_name": "dev-1", "display_name": "Dev", "desc": "Developer", "fork": True}
+    if source is not None:
+        expert_inputs["fork_source"] = source
+        teammate_inputs["fork_source"] = source
+    for name, inputs in (("spawn_expert", expert_inputs), ("spawn_teammate", teammate_inputs)):
+        result = await tools[name].invoke(inputs)
+        assert not result.success
+        assert "native in-process teammate" in result.error
+    capture.assert_not_called()
+    assert await _member_count(db) == 0
+
+
+@pytest.mark.level0
+@pytest.mark.asyncio
+async def test_cli_leader_forks_a_teammate_from_a_native_source(db: TeamDatabase, catalog: FakeCatalog) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=False)
+    tool = _tools(backend, catalog)["spawn_teammate"]
+    result = await tool.invoke(
+        {"member_name": "dev-1", "display_name": "Dev", "desc": "Developer", "fork": True, "fork_source": "reader"}
+    )
+    assert result.success
+    assert backend.pending_fork_on_spawn("dev-1")["source"] == "reader"
+
+
+@pytest.mark.level0
+@pytest.mark.parametrize("lang", ["cn", "en"])
+@pytest.mark.parametrize("leader_forkable", [True, False])
+def test_fork_prose_follows_whether_the_leader_can_be_a_source(
+    db: TeamDatabase, catalog: FakeCatalog, lang: str, leader_forkable: bool
+) -> None:
+    backend = _backend(db, enable_fork=True, leader_forkable=leader_forkable)
+    backend.set_expert_fork_capture(MagicMock())
+    tools = _tools(backend, catalog, lang=lang)
+    marker = "harness"
+    for name in ("spawn_teammate", "spawn_expert"):
+        card = tools[name].card
+        fork_source = card.input_params["properties"]["fork_source"]["description"]
+        assert (marker in card.description) is not leader_forkable
+        assert (marker in fork_source) is not leader_forkable
+        assert "{{" not in card.description
