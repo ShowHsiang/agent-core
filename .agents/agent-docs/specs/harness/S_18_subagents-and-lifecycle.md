@@ -78,7 +78,9 @@ Browser 的完整工具、Rails、运行时与宿主接入统一见
    `tool_owner_id`。固定 reader、batch、phase 和 recall 等有状态工具通过已有 AbilityManager 注册到该 owner，
    不得被另一个成员或同会话重建的实例覆盖。调用方显式提供 owner 时保留其值，由调用方保证并发唯一性。
    MCP 的 browser key/page binding 与工具 owner 各自保持原有职责；任务 prepare/cleanup 仍作用于本实例 Runtime。
-   固定工具沿用任务 prepare/cleanup 钩子重注册/释放；先停止 Runtime，再移除仍属于本实例的工具注册。
+   固定工具沿用任务 prepare/cleanup 钩子恢复/释放；先停止 Runtime，再移除仍属于本实例的工具注册。
+   prepare 只恢复已由装配/事件流程加入本实例 AbilityManager、且全局注册已释放的原工具；
+   不提前注册待处理的 event 工具，不刷新仍存在的注册，也不重新启用已移除的能力。
    同一代理再次 prepare 可恢复原工具，不删除其他实例的注册，也不改变 checkpoint 和浏览器 profile。
 7. **同步创建路径**：`create_*_agent(config, ...)` 是同步（复用 `create_deep_agent` 的
    同步构造，`S_01` 不变量 3）；`enable_subagent_runtime` 时才进 `S_10` 的异步控制面。

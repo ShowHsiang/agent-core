@@ -20,14 +20,16 @@ design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有
 - 当前契约：[S_18 子代理生命周期](../specs/harness/S_18_subagents-and-lifecycle.md)。
 - 现场两个团队成员有不同 MCP/page 身份，却将辅助工具注册为同一 AgentCard owner。
   后注册的 B 覆盖 A 的 reader/batch；B 完成并清理后，A 调用这些工具又启动 B 的连接。
-  A 最后只清理自身，B 的 heartbeat 继续存在。现场使用 LLM 模式，不是 Jev 决策错误。
+  A 最后只清理自身。尾部 heartbeat 没有成员身份，不能逐条认定来自 B；
+  独立使用真实工厂、注册表、Session、派发及 service 生命周期的受控复现确认了 B 被重启后残留 heartbeat。
+  现场使用 LLM 模式，不是 Jev 决策错误。
 
 ## 实施与取舍
 
 复用 `DeepAgentConfig.tool_owner_id`、AbilityManager 和现有任务 prepare/cleanup：
 
 1. 工厂默认分配实例唯一 owner，保持稳定 AgentCard/checkpoint；显式 owner 不覆盖。
-2. prepare 恢复本实例辅助工具；逆序 cleanup 先停止 policy/runtime，再删除自身辅助工具注册。
+2. prepare 仅恢复本实例已注册过且已从 Runner 释放的辅助工具；逆序 cleanup 先停止 policy/runtime，再删除自身辅助工具注册。
 3. 删除前检查注册对象身份，避免清理其他实例后来注册的对象；同一实例可以再次 prepare。
 
 不修改全局 Runner、页面绑定、Cookie、Jev/LLM 策略，不引入新管理器。
@@ -48,3 +50,13 @@ design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有
 
 尚未重跑打包 Electron 的真实网站集群任务；宿主页签状态投影修复与验证在 jiuwenswarm 维护。
 该边界需发布验收继续覆盖，不把受控 I/O 回归称为现场端到端验收。
+
+## 同日复查与收缩
+
+上一补丁无条件 `add_ability` 会绕过新版工厂的 event 注册队列，也会在初次 prepare 时重复刷新已有工具。
+新增回归在原补丁上复现：事件尚未 flush，prepare 就将 reader 放入 AbilityManager；静态模式重复注册六个 helper。
+修正使用现有 AbilityManager card 身份及 Runner 查询，只恢复该实例仍持有且注册已释放的工具。
+初次 event 注册继续由既有事件通道完成，显式移除的能力不会因再次 prepare 被恢复；不新建注册队列或管理器。
+验证范围包括实际事件总线/handler、注册后派发、cleanup 后重用和原并发隔离回归。
+本轮在上述两个基线上分别运行原五个测试文件及 `test_tool_registration_event_mode.py`，各 **98 项通过**。
+这修复的是补丁兼容边界，不改变独立 dispatch 复现已证明的工具所有权根因。
