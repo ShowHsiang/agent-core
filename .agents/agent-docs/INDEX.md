@@ -55,6 +55,7 @@ generated: true
 | [harness/moa](#module-harness-moa) |
 | [harness/observability](#module-harness-observability) |
 | [harness/prompts/tools](#module-harness-prompts-tools) |
+| [harness/personal_context](#module-harness-personal_context) |
 | [harness/rails](#module-harness-rails) |
 | [harness/rails/evolution](#module-harness-rails-evolution) |
 | [harness/rails/memory](#module-harness-rails-memory) |
@@ -799,6 +800,13 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261103_1124_web-retrieval-quality](features/F_20261103_1124_web-retrieval-quality.md) | F | 免费 Web 检索质量、抓取可靠性与调用预算 | ShowHsiang | 无独立 D：用户已在对话中确认基于实际案例的调整策略，本次直接落实既有工具链修复，无独立 D。 |
+<a id="module-harness-personal_context"></a>
+
+## harness/personal_context
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261210_1429_capacity-worker-cancellation](bugfix/harness/B_20261210_1429_capacity-worker-cancellation.md) | B | PersonalContext 容量维护须向调用方传播取消 | ShowHsiang | 无独立 D：恢复现有取消与子进程回收契约，不改变维护策略或浏览器任务时限。 |
 
 <a id="module-harness-rails"></a>
 
