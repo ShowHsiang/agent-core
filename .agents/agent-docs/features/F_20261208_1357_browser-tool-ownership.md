@@ -5,9 +5,13 @@ type: F
 author: ShowHsiang
 modules:
   - openjiuwen/harness/subagents
+  - openjiuwen/harness/tools/browser_move/playwright_runtime
 files:
   - openjiuwen/harness/subagents/browser_agent.py
+  - openjiuwen/harness/tools/browser_move/playwright_runtime/runtime.py
+  - tests/unit_tests/harness/tools/browser_move/test_browser_jev_integration.py
   - tests/unit_tests/harness/tools/browser_move/test_browser_tool_ownership.py
+  - tests/unit_tests/harness/tools/browser_move/test_create_browser_agent.py
 designs: []
 design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有所有权与任务清理契约，无独立设计。
 ---
@@ -16,7 +20,8 @@ design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有
 
 ## 依据与根因
 
-- 问题：[jiuwenswarm #14233](https://github.com/openJiuwen-ai/jiuwenswarm/issues/14233)。
+- SDK 问题：[agent-core #3486](https://github.com/openJiuwen-ai/agent-core/issues/3486)。
+- 下游现场：[jiuwenswarm #14233](https://github.com/openJiuwen-ai/jiuwenswarm/issues/14233)。
 - 当前契约：[S_18 子代理生命周期](../specs/harness/S_18_subagents-and-lifecycle.md)。
 - 现场两个团队成员有不同 MCP/page 身份，却将辅助工具注册为同一 AgentCard owner。
   后注册的 B 覆盖 A 的 reader/batch；B 完成并清理后，A 调用这些工具又启动 B 的连接。
@@ -29,8 +34,8 @@ design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有
 复用 `DeepAgentConfig.tool_owner_id`、AbilityManager 和现有任务 prepare/cleanup：
 
 1. 工厂默认分配实例唯一 owner，保持稳定 AgentCard/checkpoint；显式 owner 不覆盖。
-2. prepare 仅恢复本实例已注册过且已从 Runner 释放的辅助工具；逆序 cleanup 先停止 policy/runtime，再删除自身辅助工具注册。
-3. 删除前检查注册对象身份，避免清理其他实例后来注册的对象；同一实例可以再次 prepare。
+2. 同一浏览器上的任务通过现有执行队列依次取得使用权。当前任务退出时释放自己的 policy 和 MCP 绑定，随后下一任务才能执行。
+3. 已进入 prepare 的任务共同持有本实例的辅助工具注册。最后一个使用者退出后按对象身份删除注册。再次 prepare 时只恢复本实例仍持有卡片的工具。
 
 不修改全局 Runner、页面绑定、Cookie、Jev/LLM 策略，不引入新管理器。
 不把固定 AgentCard 改成随机 ID，以免破坏 checkpoint 身份；不靠前端强制停止 busy 掩盖连接泄漏。
@@ -60,3 +65,19 @@ design_note: 按用户确认的 jiuwenswarm issue 14233 现场分析修复现有
 验证范围包括实际事件总线/handler、注册后派发、cleanup 后重用和原并发隔离回归。
 本轮在上述两个基线上分别运行原五个测试文件及 `test_tool_registration_event_mode.py`，各 **98 项通过**。
 这修复的是补丁兼容边界，不改变独立 dispatch 复现已证明的工具所有权根因。
+
+## 官方 PR 基线验证
+
+同日从官方 develop `ebc2cc5a6` 整理净修复，排除 fork 的其他历史代码/文档。
+同一组 factory/runtime/service/ownership/event-registration 回归 **98 项通过**。
+关联 SDK issue #3486；Swarm 消费方需在 SDK 合入后更新其官方 pin，面板投影不能替代 SDK 隔离。
+
+## 同一实例被并发复用
+
+在原 PR 提交 `5966ccdf6` 上，让两个任务复用同一个子代理实例。前一个任务退出后，后一个任务仍能看到 reader 卡片，但实际派发时报 `Tool instance not found in resource_mgr`，MCP 连接也已被关闭。独立实例的 owner 隔离未覆盖这种用法。
+
+外层任务现在各自申请已有的浏览器执行权。invoke rail 复用外层申请，同一任务的异步收尾也能识别其所有权。等待者被取消时只退出自己的等待，已经交接执行权后再次到达的旧清理也不能释放新任务的资源。回归覆盖延迟清理期间排队、取消同实例或独立实例的等待者、实际 reader/batch 派发及最后一个任务退出后的资源释放。
+
+CI 报告中的三个失败均来自同一项工厂测试对钩子数量的断言。该测试现通过真实工厂分别验证 `llm`、`shadow` 和 `hybrid` 的策略连接、invoke rail 对外层执行权的复用，以及策略客户端只关闭一次。
+
+在官方 develop 基线 `ea44cc800` 上运行整个浏览器模块、事件注册及 TaskTool、SessionSpawnExecutor、SubagentInstance 测试，**1,712 项通过，0 项跳过**。页面用例使用本机无头 Edge 和本地页面。
